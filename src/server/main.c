@@ -335,6 +335,62 @@ static void dispatch_command(int index, const char *line) {
         snprintf(response + used, sizeof(response)-used, "%s", PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return;
     }
 
+    if (strncmp(line, "START_AUCTION|", 14) == 0) {
+        if (!session->is_authenticated) goto unauthorized;
+        int rid;
+        if (!parse_positive_id(line + 14, &rid) || strchr(line + 14, '|')) goto bad_request;
+        AuctionRoom *r = room_find(rid);
+        if (!r) { snprintf(response, sizeof(response), "%s|%d|Room not found%s", RESP_ERR, ERR_ROOM_NOT_FOUND, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        if (strcmp(r->owner, session->username) != 0) { snprintf(response, sizeof(response), "%s|%d|Forbidden%s", RESP_ERR, ERR_FORBIDDEN, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        AuctionItem *item = NULL;
+        StatusCode st = room_start_next_auction(r, &item);
+        if (st != STATUS_SUCCESS) { snprintf(response, sizeof(response), "%s|%d|No item available to start%s", RESP_ERR, st, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        snprintf(response, sizeof(response), "%s|%d|Auction started for item %d%s", RESP_OK, STATUS_SUCCESS, item->id, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
+        snprintf(response, sizeof(response), "%s|%s|%d|%ld|%ld%s", RESP_NOTIFY, EVENT_AUCTION_STARTED, item->id, item->start_price, item->buy_now_price, PROTOCOL_DELIMITER);
+        broadcast_room(rid, response); return;
+    }
+
+    if (strncmp(line, "BID|", 4) == 0) {
+        char copy[MAX_LINE_LENGTH], *f[5];
+        if (!session->is_authenticated) goto unauthorized;
+        strncpy(copy, line, sizeof(copy) - 1); copy[sizeof(copy) - 1] = '\0';
+        int n = split_fields(copy, f, 5);
+        int rid, item_id;
+        long amount;
+        if (n != 4 || !parse_positive_id(f[1], &rid) || !parse_positive_id(f[2], &item_id) ||
+            !parse_positive_long(f[3], &amount)) goto bad_request;
+        AuctionRoom *r = room_find(rid);
+        if (!r) { snprintf(response, sizeof(response), "%s|%d|Room not found%s", RESP_ERR, ERR_ROOM_NOT_FOUND, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        if (session->current_room_id != rid) { snprintf(response, sizeof(response), "%s|%d|Join the room before bidding%s", RESP_ERR, ERR_NOT_IN_ROOM, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        AuctionItem *item = room_find_item(r, item_id);
+        StatusCode st = item ? room_place_bid(r, item, session->username, amount) : ERR_ITEM_NOT_FOUND;
+        if (st != STATUS_SUCCESS) { snprintf(response, sizeof(response), "%s|%d|Bid rejected%s", RESP_ERR, st, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        snprintf(response, sizeof(response), "%s|%d|Bid accepted|%ld%s", RESP_OK, STATUS_SUCCESS, amount, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
+        snprintf(response, sizeof(response), "%s|%s|%d|%s|%ld%s", RESP_NOTIFY, EVENT_NEW_BID, item_id, session->username, amount, PROTOCOL_DELIMITER);
+        broadcast_room(rid, response); return;
+    }
+
+    if (strncmp(line, "BUY_NOW|", 8) == 0) {
+        char copy[MAX_LINE_LENGTH], *f[4];
+        if (!session->is_authenticated) goto unauthorized;
+        strncpy(copy, line, sizeof(copy) - 1); copy[sizeof(copy) - 1] = '\0';
+        int n = split_fields(copy, f, 4);
+        int rid, item_id;
+        if (n != 3 || !parse_positive_id(f[1], &rid) || !parse_positive_id(f[2], &item_id)) goto bad_request;
+        AuctionRoom *r = room_find(rid);
+        if (!r) { snprintf(response, sizeof(response), "%s|%d|Room not found%s", RESP_ERR, ERR_ROOM_NOT_FOUND, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        if (session->current_room_id != rid) { snprintf(response, sizeof(response), "%s|%d|Join the room before buying%s", RESP_ERR, ERR_NOT_IN_ROOM, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        AuctionItem *item = room_find_item(r, item_id);
+        StatusCode st = item ? room_buy_now(r, item, session->username) : ERR_ITEM_NOT_FOUND;
+        if (st != STATUS_SUCCESS) { snprintf(response, sizeof(response), "%s|%d|Buy now rejected%s", RESP_ERR, st, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        snprintf(response, sizeof(response), "%s|%d|Purchased item %d for %ld%s", RESP_OK, STATUS_SUCCESS, item_id, item->buy_now_price, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
+        snprintf(response, sizeof(response), "%s|%s|%d|%s|%ld|BUY_NOW%s", RESP_NOTIFY, EVENT_ITEM_SOLD, item_id, session->username, item->current_price, PROTOCOL_DELIMITER);
+        broadcast_room(rid, response); return;
+    }
+
     // 2. Lệnh QUIT
     if (strcmp(line, "QUIT") == 0) {
         snprintf(response, sizeof(response), "%s|%d|Goodbye%s",

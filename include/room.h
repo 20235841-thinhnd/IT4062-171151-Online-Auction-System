@@ -12,7 +12,11 @@ typedef struct {
     char description[MAX_ITEM_DESC_LEN];
     long start_price;
     long buy_now_price;
+    long current_price;
+    char highest_bidder[MAX_USERNAME_LEN];
     bool has_been_auctioned;
+    bool is_active;
+    bool is_sold;
 } AuctionItem;
 
 typedef struct {
@@ -22,6 +26,7 @@ typedef struct {
     bool active;
     AuctionItem items[MAX_ITEMS_PER_ROOM];
     int item_count;
+    int active_item_id;
 } AuctionRoom;
 
 void room_init(void);
@@ -31,5 +36,12 @@ AuctionRoom *room_create(const char *name, const char *owner);
 int room_add_item(AuctionRoom *room, const char *name, long start_price,
                   long buy_now_price, const char *description);
 StatusCode room_delete_item(AuctionRoom *room, int item_id);
+AuctionItem *room_find_item(AuctionRoom *room, int item_id);
+StatusCode room_start_auction(AuctionRoom *room, int item_id);
+StatusCode room_start_next_auction(AuctionRoom *room, AuctionItem **started_item);
+StatusCode room_place_bid(AuctionRoom *room, AuctionItem *item,
+                          const char *username, long amount);
+StatusCode room_buy_now(AuctionRoom *room, AuctionItem *item,
+                        const char *username);
 
 #endif

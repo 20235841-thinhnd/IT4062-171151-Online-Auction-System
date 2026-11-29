@@ -1,5 +1,6 @@
 #include "room.h"
 
+#include <limits.h>
 #include <string.h>
 
 static AuctionRoom rooms[MAX_ROOMS];
@@ -69,4 +70,72 @@ StatusCode room_delete_item(AuctionRoom *room, int item_id) {
         }
     }
     return ERR_ITEM_NOT_FOUND;
+}
+
+AuctionItem *room_find_item(AuctionRoom *room, int item_id) {
+    if (!room) return NULL;
+    for (int i = 0; i < room->item_count; ++i)
+        if (room->items[i].id == item_id) return &room->items[i];
+    return NULL;
+}
+
+StatusCode room_start_auction(AuctionRoom *room, int item_id) {
+    if (!room) return ERR_ROOM_NOT_FOUND;
+    if (room->active_item_id != 0) return ERR_ITEM_ALREADY_ACTIVE;
+    AuctionItem *item = room_find_item(room, item_id);
+    if (!item) return ERR_ITEM_NOT_FOUND;
+    if (item->has_been_auctioned || item->is_sold) return ERR_ITEM_ALREADY_ACTIVE;
+    item->has_been_auctioned = true;
+    item->is_active = true;
+    item->current_price = item->start_price;
+    item->highest_bidder[0] = '\0';
+    room->active_item_id = item->id;
+    return STATUS_SUCCESS;
+}
+
+StatusCode room_start_next_auction(AuctionRoom *room, AuctionItem **started_item) {
+    if (started_item) *started_item = NULL;
+    if (!room) return ERR_ROOM_NOT_FOUND;
+    if (room->active_item_id != 0) return ERR_ITEM_ALREADY_ACTIVE;
+    for (int i = 0; i < room->item_count; ++i) {
+        AuctionItem *item = &room->items[i];
+        if (!item->has_been_auctioned && !item->is_sold) {
+            StatusCode status = room_start_auction(room, item->id);
+            if (status == STATUS_SUCCESS && started_item) *started_item = item;
+            return status;
+        }
+    }
+    return ERR_NO_ACTIVE_ITEM;
+}
+
+StatusCode room_place_bid(AuctionRoom *room, AuctionItem *item,
+                          const char *username, long amount) {
+    if (!room || !item || room->active_item_id != item->id || !item->is_active)
+        return ERR_NO_ACTIVE_ITEM;
+    if (!username || !*username) return ERR_BAD_REQUEST;
+    if (strcmp(room->owner, username) == 0) return ERR_OWNER_CANNOT_BID;
+    if (item->highest_bidder[0] && strcmp(item->highest_bidder, username) == 0)
+        return ERR_BID_SELF_LEADING;
+    if (item->current_price > LONG_MAX - MIN_BID_INCREMENT ||
+        amount < item->current_price + MIN_BID_INCREMENT || amount >= item->buy_now_price)
+        return amount >= item->buy_now_price ? ERR_INVALID_PRICE : ERR_BID_TOO_LOW;
+    item->current_price = amount;
+    strncpy(item->highest_bidder, username, sizeof(item->highest_bidder) - 1);
+    item->highest_bidder[sizeof(item->highest_bidder) - 1] = '\0';
+    return STATUS_SUCCESS;
+}
+
+StatusCode room_buy_now(AuctionRoom *room, AuctionItem *item,
+                        const char *username) {
+    if (!room || !item || room->active_item_id != item->id || !item->is_active)
+        return ERR_NO_ACTIVE_ITEM;
+    if (!username || !*username) return ERR_BAD_REQUEST;
+    if (strcmp(room->owner, username) == 0) return ERR_OWNER_CANNOT_BID;
+    item->current_price = item->buy_now_price;
+    strncpy(item->highest_bidder, username, sizeof(item->highest_bidder) - 1);
+    item->highest_bidder[sizeof(item->highest_bidder) - 1] = '\0';
+    item->is_active = false;
+    item->is_sold = true;
+    room->active_item_id = 0;
+    return STATUS_SUCCESS;
 }
