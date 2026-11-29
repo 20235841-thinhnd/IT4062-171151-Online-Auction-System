@@ -1,6 +1,7 @@
 #include "protocol.h"
 #include "stream_buffer.h"
 #include "logger.h"
+#include "auth.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -161,12 +162,11 @@ static void dispatch_command(int index, const char *line) {
     ClientSession *session = &g_sessions[index];
     char response[MAX_LINE_LENGTH];
 
-    // Bỏ qua dòng trống
     if (line[0] == '\0') {
         return;
     }
 
-    // Lệnh PING kiểm tra kết nối sống
+    // 1. Lệnh PING
     if (strcmp(line, CMD_PING) == 0) {
         snprintf(response, sizeof(response), "%s|%d|PONG%s",
                  RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
@@ -174,7 +174,7 @@ static void dispatch_command(int index, const char *line) {
         return;
     }
 
-    // Lệnh QUIT chủ động ngắt kết nối
+    // 2. Lệnh QUIT
     if (strcmp(line, "QUIT") == 0) {
         snprintf(response, sizeof(response), "%s|%d|Goodbye%s",
                  RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
@@ -183,7 +183,114 @@ static void dispatch_command(int index, const char *line) {
         return;
     }
 
-    // Các lệnh nghiệp vụ (REGISTER, LOGIN, CREATE_ROOM, BID...) sẽ được gắn vào đây ở Commit 6 & Tuần 3
+    // 3. Lệnh REGISTER|username|password
+    if (strncmp(line, "REGISTER|", 9) == 0) {
+        const char *p1 = line + 9;
+        const char *sep = strchr(p1, FIELD_SEPARATOR_CHAR);
+        if (sep == NULL || strchr(sep + 1, FIELD_SEPARATOR_CHAR) != NULL) {
+            snprintf(response, sizeof(response), "%s|%d|Usage: REGISTER|username|password%s",
+                     RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+            return;
+        }
+
+        char user[MAX_USERNAME_LEN] = {0};
+        char pass[MAX_PASSWORD_LEN] = {0};
+        size_t ulen = (size_t)(sep - p1);
+        size_t plen = strlen(sep + 1);
+
+        if (ulen == 0 || ulen >= sizeof(user) || plen == 0 || plen >= sizeof(pass)) {
+            snprintf(response, sizeof(response), "%s|%d|Invalid username or password length%s",
+                     RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+            return;
+        }
+
+        memcpy(user, p1, ulen);
+        memcpy(pass, sep + 1, plen);
+
+        StatusCode st = auth_register(user, pass);
+        if (st == STATUS_CREATED) {
+            log_activity(session->ip_addr, user, "REGISTER", "SUCCESS");
+            snprintf(response, sizeof(response), "%s|%d|Registered user %s%s",
+                     RESP_OK, STATUS_CREATED, user, PROTOCOL_DELIMITER);
+        } else if (st == ERR_USER_ALREADY_EXISTS) {
+            log_activity(session->ip_addr, user, "REGISTER", "ERR_USER_ALREADY_EXISTS");
+            snprintf(response, sizeof(response), "%s|%d|Username already exists%s",
+                     RESP_ERR, ERR_USER_ALREADY_EXISTS, PROTOCOL_DELIMITER);
+        } else {
+            log_activity(session->ip_addr, user, "REGISTER", "ERR_BAD_REQUEST");
+            snprintf(response, sizeof(response), "%s|%d|Invalid registration data%s",
+                     RESP_ERR, st, PROTOCOL_DELIMITER);
+        }
+        send_raw(session->socket_fd, response);
+        return;
+    }
+
+    // 4. Lệnh LOGIN|username|password
+    if (strncmp(line, "LOGIN|", 6) == 0) {
+        const char *p1 = line + 6;
+        const char *sep = strchr(p1, FIELD_SEPARATOR_CHAR);
+        if (sep == NULL || strchr(sep + 1, FIELD_SEPARATOR_CHAR) != NULL) {
+            snprintf(response, sizeof(response), "%s|%d|Usage: LOGIN|username|password%s",
+                     RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+            return;
+        }
+
+        char user[MAX_USERNAME_LEN] = {0};
+        char pass[MAX_PASSWORD_LEN] = {0};
+        size_t ulen = (size_t)(sep - p1);
+        size_t plen = strlen(sep + 1);
+
+        if (ulen == 0 || ulen >= sizeof(user) || plen == 0 || plen >= sizeof(pass)) {
+            snprintf(response, sizeof(response), "%s|%d|Invalid credentials%s",
+                     RESP_ERR, ERR_INVALID_CREDENTIALS, PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+            return;
+        }
+
+        memcpy(user, p1, ulen);
+        memcpy(pass, sep + 1, plen);
+
+        StatusCode st = auth_login(session, g_sessions, MAX_CLIENTS, user, pass);
+        if (st == STATUS_SUCCESS) {
+            log_activity(session->ip_addr, session->username, "LOGIN", "SUCCESS");
+            snprintf(response, sizeof(response), "%s|%d|Welcome %s%s",
+                     RESP_OK, STATUS_SUCCESS, session->username, PROTOCOL_DELIMITER);
+        } else if (st == ERR_ALREADY_LOGGED_IN) {
+            log_activity(session->ip_addr, user, "LOGIN", "ERR_ALREADY_LOGGED_IN");
+            snprintf(response, sizeof(response), "%s|%d|Account already logged in%s",
+                     RESP_ERR, ERR_ALREADY_LOGGED_IN, PROTOCOL_DELIMITER);
+        } else {
+            log_activity(session->ip_addr, user, "LOGIN", "ERR_INVALID_CREDENTIALS");
+            snprintf(response, sizeof(response), "%s|%d|Invalid username or password%s",
+                     RESP_ERR, ERR_INVALID_CREDENTIALS, PROTOCOL_DELIMITER);
+        }
+        send_raw(session->socket_fd, response);
+        return;
+    }
+
+    // 5. Lệnh LOGOUT
+    if (strcmp(line, CMD_LOGOUT) == 0) {
+        char prev_user[MAX_USERNAME_LEN];
+        strncpy(prev_user, session->username, sizeof(prev_user));
+
+        StatusCode st = auth_logout(session);
+        if (st == STATUS_SUCCESS) {
+            log_activity(session->ip_addr, prev_user, "LOGOUT", "SUCCESS");
+            snprintf(response, sizeof(response), "%s|%d|Logged out%s",
+                     RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
+        } else {
+            log_activity(session->ip_addr, "GUEST", "LOGOUT", "ERR_UNAUTHORIZED");
+            snprintf(response, sizeof(response), "%s|%d|Not logged in%s",
+                     RESP_ERR, ERR_UNAUTHORIZED, PROTOCOL_DELIMITER);
+        }
+        send_raw(session->socket_fd, response);
+        return;
+    }
+
+    // Lệnh chưa hỗ trợ
     log_activity(session->ip_addr,
                  session->is_authenticated ? session->username : "GUEST",
                  line,
