@@ -2,6 +2,7 @@
 #include "stream_buffer.h"
 #include "logger.h"
 #include "auth.h"
+#include "room.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,47 @@ static volatile sig_atomic_t g_running = 1;
 
 /* Mảng quản lý toàn bộ phiên kết nối của các Client */
 static ClientSession g_sessions[MAX_CLIENTS];
+static void send_raw(int socket_fd, const char *msg);
+
+static void broadcast_room(int room_id, const char *message) {
+    for (int i = 0; i < MAX_CLIENTS; ++i)
+        if (g_sessions[i].socket_fd >= 0 && g_sessions[i].is_authenticated &&
+            g_sessions[i].current_room_id == room_id)
+            send_raw(g_sessions[i].socket_fd, message);
+}
+
+static void leave_room(ClientSession *session) {
+    if (!session || session->current_room_id < 0) return;
+    int id = session->current_room_id;
+    char event[MAX_LINE_LENGTH];
+    snprintf(event, sizeof(event), "%s|%s|%s%s", RESP_NOTIFY, EVENT_USER_LEFT,
+             session->username, PROTOCOL_DELIMITER);
+    broadcast_room(id, event);
+    session->current_room_id = -1;
+}
+
+static int split_fields(char *line, char *fields[], int capacity) {
+    int n = 0;
+    char *p = line;
+    while (n < capacity) {
+        fields[n++] = p;
+        char *sep = strchr(p, FIELD_SEPARATOR_CHAR);
+        if (!sep) return n;
+        *sep = '\0';
+        p = sep + 1;
+    }
+    return strchr(p, FIELD_SEPARATOR_CHAR) ? capacity + 1 : n;
+}
+
+static bool parse_positive_long(const char *s, long *out) {
+    if (!s || !*s) return false;
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(s, &end, 10);
+    if (errno || *end || value <= 0) return false;
+    *out = value;
+    return true;
+}
 
 static void handle_signal(int sig) {
     (void)sig;
@@ -71,6 +113,7 @@ static void disconnect_client(int index, const char *reason) {
     }
 
     ClientSession *session = &g_sessions[index];
+    leave_room(session);
     printf("[Server] Client %s:%d (fd=%d, user=%s) disconnected: %s\n",
            session->ip_addr,
            session->port,
@@ -172,6 +215,105 @@ static void dispatch_command(int index, const char *line) {
                  RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
         send_raw(session->socket_fd, response);
         return;
+    }
+
+    if (strncmp(line, "CREATE_ROOM|", 12) == 0) {
+        if (!session->is_authenticated) goto unauthorized;
+        const char *name = line + 12;
+        if (!*name || strlen(name) >= MAX_ROOM_NAME_LEN || strchr(name, '|')) goto bad_request;
+        AuctionRoom *r = room_create(name, session->username);
+        if (!r) { snprintf(response, sizeof(response), "%s|%d|Room limit reached%s", RESP_ERR, ERR_INTERNAL_ERROR, PROTOCOL_DELIMITER); }
+        else snprintf(response, sizeof(response), "%s|%d|%d|%s%s", RESP_OK, STATUS_CREATED, r->id, r->name, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response); return;
+    }
+
+    if (strcmp(line, CMD_LIST_ROOMS) == 0) {
+        size_t used = 0;
+        used += (size_t)snprintf(response + used, sizeof(response) - used, "%s|%d", RESP_OK, STATUS_SUCCESS);
+        for (int i = 0; i < MAX_ROOMS && used + 32 < sizeof(response); ++i) {
+            AuctionRoom *r = room_at(i);
+            if (r) {
+                int n = snprintf(response + used, sizeof(response) - used, "|%d,%s,%s", r->id, r->name, r->owner);
+                if (n < 0 || (size_t)n >= sizeof(response) - used) break;
+                used += (size_t)n;
+            }
+        }
+        snprintf(response + used, sizeof(response) - used, "%s", PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response); return;
+    }
+
+    if (strncmp(line, "JOIN_ROOM|", 10) == 0) {
+        if (!session->is_authenticated) goto unauthorized;
+        long id;
+        if (!parse_positive_long(line + 10, &id) || strchr(line + 10, '|')) goto bad_request;
+        AuctionRoom *r = room_find((int)id);
+        if (!r) { snprintf(response, sizeof(response), "%s|%d|Room not found%s", RESP_ERR, ERR_ROOM_NOT_FOUND, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        if (session->current_room_id >= 0) { snprintf(response, sizeof(response), "%s|%d|Already in a room%s", RESP_ERR, ERR_ALREADY_IN_ROOM, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        session->current_room_id = r->id;
+        snprintf(response, sizeof(response), "%s|%d|Joined room %d%s", RESP_OK, STATUS_SUCCESS, r->id, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
+        snprintf(response, sizeof(response), "%s|%s|%s%s", RESP_NOTIFY, EVENT_USER_JOINED, session->username, PROTOCOL_DELIMITER);
+        broadcast_room(r->id, response); return;
+    }
+
+    if (strcmp(line, CMD_LEAVE_ROOM) == 0) {
+        if (!session->is_authenticated) goto unauthorized;
+        if (session->current_room_id < 0) { snprintf(response, sizeof(response), "%s|%d|Not in a room%s", RESP_ERR, ERR_NOT_IN_ROOM, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        leave_room(session);
+        snprintf(response, sizeof(response), "%s|%d|Left room%s", RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response); return;
+    }
+
+    if (strncmp(line, "ADD_ITEM|", 9) == 0) {
+        char copy[MAX_LINE_LENGTH], *f[7];
+        if (!session->is_authenticated) goto unauthorized;
+        strncpy(copy, line, sizeof(copy)-1); copy[sizeof(copy)-1] = '\0';
+        int n = split_fields(copy, f, 7);
+        long rid, start, buy;
+        if (n != 6 || !parse_positive_long(f[1], &rid) || !*f[2] || strlen(f[2]) >= MAX_ITEM_NAME_LEN ||
+            !parse_positive_long(f[3], &start) || !parse_positive_long(f[4], &buy) || buy < start ||
+            strlen(f[5]) >= MAX_ITEM_DESC_LEN) goto bad_request;
+        AuctionRoom *r = room_find((int)rid);
+        if (!r) { snprintf(response, sizeof(response), "%s|%d|Room not found%s", RESP_ERR, ERR_ROOM_NOT_FOUND, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        if (strcmp(r->owner, session->username) != 0) { snprintf(response, sizeof(response), "%s|%d|Forbidden%s", RESP_ERR, ERR_FORBIDDEN, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        int item_id = room_add_item(r, f[2], start, buy, f[5]);
+        if (item_id < 0) { snprintf(response, sizeof(response), "%s|%d|Item limit reached%s", RESP_ERR, ERR_INTERNAL_ERROR, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        snprintf(response, sizeof(response), "%s|%d|%d%s", RESP_OK, STATUS_CREATED, item_id, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
+        snprintf(response, sizeof(response), "%s|%s|%d|%s|%ld|%ld|%s%s", RESP_NOTIFY, EVENT_NEW_ITEM, item_id, f[2], start, buy, f[5], PROTOCOL_DELIMITER);
+        broadcast_room((int)rid, response); return;
+    }
+
+    if (strncmp(line, "DEL_ITEM|", 9) == 0) {
+        char copy[MAX_LINE_LENGTH], *f[4];
+        if (!session->is_authenticated) goto unauthorized;
+        strncpy(copy, line, sizeof(copy)-1); copy[sizeof(copy)-1] = '\0';
+        int n = split_fields(copy, f, 4); long rid, item_id;
+        if (n != 3 || !parse_positive_long(f[1], &rid) || !parse_positive_long(f[2], &item_id)) goto bad_request;
+        AuctionRoom *r = room_find((int)rid);
+        if (!r) { snprintf(response, sizeof(response), "%s|%d|Room not found%s", RESP_ERR, ERR_ROOM_NOT_FOUND, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        if (strcmp(r->owner, session->username) != 0) { snprintf(response, sizeof(response), "%s|%d|Forbidden%s", RESP_ERR, ERR_FORBIDDEN, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        StatusCode st = room_delete_item(r, (int)item_id);
+        if (st != STATUS_SUCCESS) { snprintf(response, sizeof(response), "%s|%d|Cannot delete item%s", RESP_ERR, st, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        snprintf(response, sizeof(response), "%s|%d|Item deleted%s", RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
+        snprintf(response, sizeof(response), "%s|%s|%d%s", RESP_NOTIFY, EVENT_ITEM_REMOVED, (int)item_id, PROTOCOL_DELIMITER);
+        broadcast_room((int)rid, response); return;
+    }
+
+    if (strncmp(line, "LIST_ITEMS|", 11) == 0) {
+        long rid;
+        if (!parse_positive_long(line + 11, &rid) || strchr(line + 11, '|')) goto bad_request;
+        AuctionRoom *r = room_find((int)rid);
+        if (!r) { snprintf(response, sizeof(response), "%s|%d|Room not found%s", RESP_ERR, ERR_ROOM_NOT_FOUND, PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return; }
+        size_t used = (size_t)snprintf(response, sizeof(response), "%s|%d", RESP_OK, STATUS_SUCCESS);
+        for (int i = 0; i < r->item_count && used + 64 < sizeof(response); ++i) {
+            AuctionItem *it = &r->items[i];
+            int n = snprintf(response + used, sizeof(response)-used, "|%d,%s,%ld,%ld,%s", it->id, it->name, it->start_price, it->buy_now_price, it->description);
+            if (n < 0 || (size_t)n >= sizeof(response)-used) break;
+            used += (size_t)n;
+        }
+        snprintf(response + used, sizeof(response)-used, "%s", PROTOCOL_DELIMITER); send_raw(session->socket_fd, response); return;
     }
 
     // 2. Lệnh QUIT
@@ -276,6 +418,7 @@ static void dispatch_command(int index, const char *line) {
         char prev_user[MAX_USERNAME_LEN];
         strncpy(prev_user, session->username, sizeof(prev_user));
 
+        leave_room(session);
         StatusCode st = auth_logout(session);
         if (st == STATUS_SUCCESS) {
             log_activity(session->ip_addr, prev_user, "LOGOUT", "SUCCESS");
@@ -289,6 +432,18 @@ static void dispatch_command(int index, const char *line) {
         send_raw(session->socket_fd, response);
         return;
     }
+
+unauthorized:
+    snprintf(response, sizeof(response), "%s|%d|Login required%s",
+             RESP_ERR, ERR_UNAUTHORIZED, PROTOCOL_DELIMITER);
+    send_raw(session->socket_fd, response);
+    return;
+
+bad_request:
+    snprintf(response, sizeof(response), "%s|%d|Invalid command arguments%s",
+             RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
+    send_raw(session->socket_fd, response);
+    return;
 
     // Lệnh chưa hỗ trợ
     log_activity(session->ip_addr,
@@ -412,6 +567,7 @@ int main(int argc, char *argv[]) {
     }
 
     init_sessions();
+    room_init();
 
     printf("=== Online Auction Server listening on port %d (fast_timer=%s) ===\n",
            port, fast_timer ? "ON" : "OFF");

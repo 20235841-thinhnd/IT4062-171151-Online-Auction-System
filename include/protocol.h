@@ -67,6 +67,7 @@
 #define EVENT_USER_JOINED       "USER_JOINED"   // NOTIFY|USER_JOINED|username\r\n
 #define EVENT_USER_LEFT         "USER_LEFT"     // NOTIFY|USER_LEFT|username\r\n
 #define EVENT_NEW_ITEM          "NEW_ITEM"      // NOTIFY|NEW_ITEM|item_id|name|start_price|buy_now_price|desc\r\n
+#define EVENT_ITEM_REMOVED      "ITEM_REMOVED"  // NOTIFY|ITEM_REMOVED|item_id\r\n
 #define EVENT_NEW_BID           "NEW_BID"       // NOTIFY|NEW_BID|item_id|username|new_price\r\n
 #define EVENT_COUNTDOWN         "COUNTDOWN"     // NOTIFY|COUNTDOWN|attempt|item_id|current_price|leader\r\n
 #define EVENT_ITEM_SOLD         "ITEM_SOLD"     // NOTIFY|ITEM_SOLD|item_id|winner|final_price|reason\r\n
