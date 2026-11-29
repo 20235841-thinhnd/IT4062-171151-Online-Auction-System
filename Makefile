@@ -39,22 +39,35 @@ $(SERVER_BIN): $(SERVER_SRCS)
 $(CLIENT_BIN): $(CLIENT_SRCS)
 	$(CC) $(CFLAGS) $(CLIENT_SRCS) -o $(CLIENT_BIN)
 
-# Biên dịch và chạy Unit Test kèm cờ đo Coverage
+# Biên dịch và chạy toàn bộ Unit Test kèm cờ đo Coverage
 test: dirs
-	@if [ -z "$(wildcard $(TEST_DIR)/*.c)" ]; then \
+	@if ! ls $(TEST_DIR)/test_*.c >/dev/null 2>&1; then \
 		echo "Chưa có file test nào trong thư mục $(TEST_DIR)/"; \
 	else \
-		$(CC) $(CFLAGS) $(COV_FLAGS) $(CORE_SRCS) $(TEST_SRCS) -I$(TEST_DIR)/unity -o $(TEST_BIN); \
-		./$(TEST_BIN); \
+		set -e; \
+		for test_file in $(TEST_DIR)/test_*.c; do \
+			if ! grep -q "UNITY_BEGIN" "$$test_file"; then \
+				echo "=== Skipping empty test file: $$test_file ==="; \
+				continue; \
+			fi; \
+			bin_name="$(BIN_DIR)/$$(basename "$$test_file" .c)"; \
+			echo "=== Compiling & Running $$test_file ==="; \
+			$(CC) $(CFLAGS) $(COV_FLAGS) $(CORE_SRCS) "$$test_file" $(TEST_DIR)/unity/unity.c -I$(TEST_DIR)/unity -o "$$bin_name"; \
+			"$$bin_name"; \
+		done; \
 	fi
 
 # Xuất báo cáo độ phủ mã nguồn (Coverage > 90%) bằng gcov và lcov
 coverage: test
-	@if ! ls $(TEST_DIR)/*.c >/dev/null 2>&1 || [ -z "$(CORE_SRCS)" ]; then \
+	@if ! ls $(TEST_DIR)/test_*.c >/dev/null 2>&1 || [ -z "$(CORE_SRCS)" ]; then \
 		echo "Bỏ qua coverage vì chưa có file test hoặc file module lõi."; \
 	else \
 		mkdir -p $(COV_DIR); \
-		gcov -o $(TEST_BIN) $(CORE_SRCS); \
+		for test_file in $(TEST_DIR)/test_*.c; do \
+			grep -q "UNITY_BEGIN" "$$test_file" || continue; \
+			bin_name="$(BIN_DIR)/$$(basename "$$test_file" .c)"; \
+			gcov -o "$$bin_name" $(CORE_SRCS) >/dev/null 2>&1 || true; \
+		done; \
 		mv -f *.gcov $(COV_DIR)/ 2>/dev/null || true; \
 		if command -v lcov >/dev/null 2>&1; then \
 			lcov --capture --directory $(BIN_DIR) --output-file $(COV_DIR)/coverage.info; \
