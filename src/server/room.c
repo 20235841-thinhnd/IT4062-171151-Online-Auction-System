@@ -24,7 +24,8 @@ AuctionRoom *room_at(int index) {
 }
 
 AuctionRoom *room_create(const char *name, const char *owner) {
-    if (!name || !*name || !owner || !*owner) return NULL;
+    if (!name || !*name || strlen(name) >= MAX_ROOM_NAME_LEN ||
+        !owner || !*owner || strlen(owner) >= MAX_USERNAME_LEN) return NULL;
     for (int i = 0; i < MAX_ROOMS; ++i) {
         if (!rooms[i].active) {
             AuctionRoom *r = &rooms[i];
@@ -41,7 +42,10 @@ AuctionRoom *room_create(const char *name, const char *owner) {
 
 int room_add_item(AuctionRoom *room, const char *name, long start_price,
                   long buy_now_price, const char *description) {
-    if (!room || !name || !*name || !description || room->item_count >= MAX_ITEMS_PER_ROOM)
+    if (!room || !name || !*name || strlen(name) >= MAX_ITEM_NAME_LEN ||
+        !description || strlen(description) >= MAX_ITEM_DESC_LEN ||
+        start_price <= 0 || buy_now_price < start_price ||
+        room->item_count >= MAX_ITEMS_PER_ROOM)
         return -1;
     AuctionItem *item = &room->items[room->item_count++];
     memset(item, 0, sizeof(*item));
