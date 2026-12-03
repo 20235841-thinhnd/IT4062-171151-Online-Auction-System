@@ -1,0 +1,706 @@
+--- PAGE 1 ---\nThực hành lập trình mạng
+https://gemini.google.com/app/24d366d23c165400
+User prompt: nhóm chúng tôi gồm 2 thành viên cần thực hiện dự án cuối kì và bảo vệ theo các yêu cầu ở trong ảnh, đề bài của chúng tôi là: Xây dựng ứng dụng đấu giá trực tuyến Mô tả: Mỗi người tham gia đấu
+giá có thể thực hiện các chức năng sau:  - Tạo phòng đấu giá  - Tham gia một phòng đấu giá. tại một thời điểm, mỗi người chỉ được tham gia vào 1 phòng đấu giá.  - Bán vật phẩm trong phòng đấu giá do người
+dùng tạo. Mỗi phẩm phẩm bán đấu giá cần có thông tin về vật phẩm, giá khởi điểm, giá bán ngay. Người dùng có thể rút vật phẩm ra khỏi phòng đấu giá nếu vật phẩm đó chưa được đem ra đấu giá. Các vật phẩm
+được đăng bán lần lượt sẽ được giới thiệu trong phiên bán  - Đấu giá vật phẩm. Người dùng phải tố giá lớn hơn giá hiện tại ít nhất 10.000 đồng. Nếu lệnh đặt giá hợp lệ, những người dùng trong phòng đấu giá được
+thông báo giá mới của vật phẩm. Sau mỗi lần đặt giá 3 phút, nếu không có ai trả giá cao hơn, server gửi thông báo 3 lần, mỗi lần cách nh  - Mua ngay vật phẩm không qua đấu giá Tiêu chí đánh giá: - Xử lý truyền
+dòng: 1 điểm  - Cài đặt cơ chế vào/ra socket trên server: 2 điểm  - Đăng ký và quản lý tài khoản: 2 điểm  - Đăng nhập và quản lý phiên: 2 điểm  - Kiểm soát quyền truy cập phòng đấu giá: 1 điểm  - Tạo phòng đấu
+giá: 1 điểm  - Liệt kê phòng đấu giá: 1 điểm  - Tạo vật phẩm đấu giá: 3 điểm  - Xóa vật phẩm trong phòng đấu giá: 1 điểm  - Tham gia phòng đấu giá: 2 điểm  - Tố giá: 2 điểm  - Mua trực tiếp: 1 điểm  - Ghi log hoạt
+động: 1 điểm thì tôi nên thực hiện như thế nào, hãy suy nghĩ kĩ và lập cho tôi kế hoạch thật chi tiết dành cho 2 người và quy trình thực hiện commit cũng như tìm hiểu và học tập như thế nào để đảm bảo cuối kì bảo
+vệ thật tốt
+Response: Để đạt điểm tối đa cho dự án cuối kỳ môn Lập trình mạng (IT4062) với mốc bảo vệ dự kiến vào 22/12 – 29/12 (khoảng 5–6 tuần tính từ giữa tháng 11), nhóm 2 người cần bám sát cả 20 điểm tiêu chí
+chức năng lẫn các quy định khắt khe về GitHub, Unit Test (>90%) và Load Test trong thông báo của giảng viên.
+Dưới đây là bản thiết kế kiến trúc, lộ trình phân công chi tiết cho 2 thành viên và quy chuẩn làm việc để nhóm bạn triển khai trơn tru và bảo vệ thuyết phục nhất.
+1. Phân tích & Thiết kế Kiến trúc Hệ thống (Chuẩn ăn trọn 20 điểm)
+Đề bài của bạn có hai đặc điểm cốt lõi về mặt kỹ thuật mạng: truyền thông hướng dòng (Stream) và bộ đếm thời gian (Timer 3 phút + đếm ngược 3 lần) song song với việc phục vụ nhiều client.
+A. Lựa chọn mô hình I/O và Đồng thời (2 điểm)
+Mô hình đề xuất: I/O Multiplexing (select() hoặc poll()) kết hợp Timeout.
+Tại sao nên chọn select() / poll() thay vì fork()?
+Các phòng đấu giá cần chia sẻ trạng thái liên tục (giá hiện tại, người giữ giá, danh sách vật phẩm, danh sách người trong phòng) và broadcast thông báo tức thì cho tất cả thành viên trong phòng. Nếu
+dùng fork(), việc đồng bộ trạng thái phòng và timer qua IPC sẽ rất phức tạp và dễ lỗi.
+Dùng select() / poll() với tham số timeout (ví dụ 1 giây) trên 1 tiến trình duy nhất giúp vừa lắng nghe socket từ tất cả client, vừa kiểm tra đồng hồ đếm ngược (timer) của từng phòng đấu giá mỗi
+giây một cách chính xác và hoàn toàn không cần Mutex phức tạp.
+B. Giao thức tầng Ứng dụng & Xử lý Truyền dòng (1 điểm)
+TCP là giao thức hướng dòng byte (byte-stream), dễ xảy ra hiện tượng dính gói (sticky packets) hoặc phân mảnh gói (fragmented packets) khi mạng lag hoặc gửi liên tục.
+Giải pháp: Quy định ký tự phân tách thông điệp là \r\n (CRLF).
+Kỹ thuật cài đặt: Mỗi ClientSession trên Server (và cả phía Client) phải có một bộ đệm nhận riêng (recv_buffer) và con trỏ độ dài hiện tại (buf_len). Mỗi lần recv() về, nối dữ liệu vào recv_buffer, sau
+đó dùng vòng lặp cắt từng lệnh hoàn chỉnh kết thúc bằng \r\n để xử lý; phần dữ liệu dư chưa có \r\n được giữ lại chờ lần recv() tiếp theo. Đây chính là điểm ăn trọn 1 điểm "Xử lý truyền dòng" khi thầy hỏi
+vấn đáp.
+C. Cấu trúc Bản tin Giao thức (Application Protocol)
+Thiết kế giao thức dạng văn bản (Text-based Protocol) rõ ràng để dễ debug và viết Unit Test:
+Client gửi lên (Request): COMMAND|param1|param2|...\r\n
+REGISTER|username|password\r\n
+LOGIN|username|password\r\n
+\n--- PAGE 2 ---\nLOGOUT\r\n
+CREATE_ROOM|room_name\r\n
+LIST_ROOMS\r\n
+JOIN_ROOM|room_id\r\n
+LEAVE_ROOM\r\n
+ADD_ITEM|room_id|item_name|start_price|buy_now_price|description\r\n
+DEL_ITEM|room_id|item_id\r\n
+START_AUCTION|room_id\r\n (Chủ phòng bắt đầu phiên đấu giá vật phẩm tiếp theo)
+BID|room_id|item_id|amount\r\n
+BUY_NOW|room_id|item_id\r\n
+Server trả về (Response & Async Notification):
+Phản hồi trực tiếp: OK|code|message_or_data\r\n hoặc ERR|code|reason\r\n
+Thông báo đẩy (Push/Broadcast) tới phòng: NOTIFY|NEW_BID|item_id|username|new_price\r\n, NOTIFY|COUNTDOWN|attempt_1_of_3\r\n, NOTIFY|SOLD|item_id|winner|final_price\r\n,
+NOTIFY|NEXT_ITEM|item_id|name|start_price|buy_now_price\r\n.
+D. Thiết kế State Machine cho Bộ đếm thời gian Đấu giá
+Đề bài yêu cầu: Sau mỗi lần đặt giá 3 phút (180s), nếu không có ai trả giá cao hơn, server gửi thông báo 3 lần, mỗi lần cách nhau một khoảng thời gian (ví dụ 10–30 giây) trước khi chốt phiên.
+Trong struct AuctionRoom, lưu:
+last_bid_time (time_t): Thời điểm có lượt tố giá hợp lệ gần nhất (hoặc lúc vật phẩm bắt đầu lên sàn).
+warning_stage (int: 0 = chưa cảnh báo, 1 = đã nhắc lần 1, 2 = đã nhắc lần 2, 3 = đã nhắc lần 3 -> chốt đơn & chuyển sang vật phẩm kế tiếp).
+last_warning_time (time_t).
+Mẹo khi demo/test: Định nghĩa các mốc thời gian qua hằng số cấu hình (hoặc biến môi trường), ví dụ mặc định 180s và 15s, nhưng có thể truyền tham số chạy server ./server --fast-timer (15s và 3s)
+để lúc bảo vệ thầy không phải ngồi đợi đủ 3 phút mới thấy kết quả!
+2. Phân công Nhiệm vụ Chi tiết cho 2 Thành viên
+Chia theo Module dọc (Vertical Slice) kết hợp tách biệt Core Engine (Logic) và Network/Client/Testing để cả hai đều chạm vào code từ tuần đầu tiên, dễ viết Unit Test đạt Coverage > 90% và tránh xung đột
+(merge conflict) trên Git.
+Thành viên A (Nhóm trưởng / Kiến trúc & Core Engine):
+1. Tầng Mạng & Giao thức (network.c, protocol.c):
+Cài đặt Server dùng select() / poll() với non-blocking/timeout.
+Cài đặt bộ đệm xử lý truyền dòng (stream_framing) chống dính gói/cắt gói.
+Viết bộ parser tách chuỗi lệnh và đóng gói bản tin phản hồi.
+\n--- PAGE 3 ---\n2. Quản lý Tài khoản, Phiên & Log (auth.c, logger.c):
+Lưu trữ tài khoản ra file (users.txt hoặc SQLite), đăng ký, đăng nhập, kiểm tra trùng lặp phiên đăng nhập (1 tài khoản không đăng nhập 2 nơi cùng lúc), xử lý ngắt kết nối đột ngột.
+Hệ thống ghi log có timestamp ([YYYY-MM-DD HH:MM:SS] [USER] [ACTION] [RESULT]) ra file server.log.
+3. Chịu tải (Load Testing):
+Viết script/tool C hoặc Python giả lập hàng trăm client kết nối đồng thời, spam lệnh đấu giá để đo độ trễ và độ ổn định của server.
+Thành viên B (Nghiệp vụ Đấu giá, Client UI & Unit Test):
+1. Nghiệp vụ Phòng & Vật phẩm (room.c, auction.c):
+Tạo phòng, liệt kê phòng, tham gia/rời phòng (ràng buộc: mỗi user chỉ ở tối đa 1 phòng tại 1 thời điểm; kiểm soát quyền chủ phòng vs người tham gia).
+Thêm vật phẩm (tên, mô tả, giá khởi điểm, giá mua ngay), xóa vật phẩm (chỉ chủ phòng được xóa và chỉ xóa được khi trạng thái là PENDING – chưa đem ra đấu giá).
+Hàng đợi vật phẩm (Queue): Tự động giới thiệu vật phẩm tiếp theo khi vật phẩm trước kết thúc.
+2. Logic Tố giá, Mua ngay & Timer (bidding.c, timer.c):
+Kiểm tra tố giá hợp lệ (
+, không tự tố giá của chính mình nếu đang dẫn đầu, không vượt quá giá mua ngay).
+Xử lý Mua ngay (BUY_NOW): Chốt vật phẩm ngay lập tức, thông báo cho cả phòng và chuyển vật phẩm tiếp theo.
+Vòng lặp kiểm tra Timer 3 phút và gửi cảnh báo 3 lần.
+3. Ứng dụng Client (client.c) & Unit Test (tests/):
+Xây dựng giao diện CLI đa luồng/dùng select() trên Client (để vừa gõ lệnh từ stdin, vừa nhận thông báo giá mới từ server real-time mà không bị đè chữ).
+Thiết lập framework Unit Test (dùng Unity hoặc Check trong C) để test toàn bộ các hàm nghiệp vụ đạt > 90% code coverage.
+3. Lộ trình 6 Tuần & Quy trình Git Commit (Đáp ứng 100% quy định)
+Thầy yêu cầu: Public GitHub repo, mỗi tuần tối thiểu 5 commit, mỗi commit cách nhau tối thiểu 30 phút, và cả 2 thành viên đều phải có commit mỗi tuần.
+Quy tắc Git bắt buộc của nhóm:
+1. Không commit trực tiếp lên nhánh main: Tạo nhánh dev, mỗi người làm trên nhánh riêng (feat/thanh-vien-a-..., feat/thanh-vien-b-...) rồi tạo Pull Request merge vào dev, cuối tuần merge dev
+vào main.
+2. Chiến lược chia nhỏ Commit (Atomic Commits): Không dồn code cuối tuần mới đẩy 1 cục. Mỗi hàm hoặc mỗi test case xong là commit ngay (đảm bảo giãn cách > 30 phút giữa các commit trong ngày,
+phân bổ đều Thứ 2 – Thứ 7).
+Ví dụ chuỗi commit trong 1 ngày:
+09:00: feat(protocol): define message framing and delimiter parser
+10:15: test(protocol): add unit tests for fragmented TCP stream
+14:30: feat(auth): implement user registration and file persistence
+16:00: test(auth): cover duplicate username and invalid password cases
+≥gi  hiện tại +
+aˊ
+10.000đ
+\n--- PAGE 4 ---\n3. Tích hợp GitHub Actions (CI) & Coverage: Cấu hình file .github/workflows/ci.yml để mỗi lần push code, GitHub tự động biên dịch bằng gcc, chạy toàn bộ Unit Test và xuất báo cáo gcov/lcov chứng
+minh Coverage > 90%.
+Kế hoạch triển khai theo từng tuần:
+Tuần 1 (16/11 – 22/11): Khởi tạo & Nền tảng Mạng
+Dựng cấu trúc repo, Makefile, cài đặt thư viện Unit Test (Unity) + gcov.
+A: Hoàn thiện TCP Server select(), bộ đệm xử lý truyền dòng (stream_buffer), Logger.
+B: Thiết kế cấu trúc dữ liệu User, Room, Item; dựng khung Client CLI dùng select() đọc song song stdin và socket.
+Mục tiêu: Mỗi người 5–6 commit; chạy thông luồng gửi/nhận tin nhắn chống dính gói.
+Tuần 2 (23/11 – 29/11): Tài khoản, Phiên & Quản lý Phòng
+A: Hoàn thiện REGISTER, LOGIN, LOGOUT, quản lý phiên đăng nhập, xử lý ngắt kết nối đột ngột (tự động rời phòng nếu rớt mạng).
+B: Hoàn thiện CREATE_ROOM, LIST_ROOMS, JOIN_ROOM, LEAVE_ROOM và kiểm soát quyền truy cập phòng.
+Mục tiêu: Mỗi người 6–7 commit; viết xong Unit Test cho module Auth và Room.
+Tuần 3 (30/11 – 06/12): Quản lý Vật phẩm & Nghiệp vụ Đấu giá
+A: Tích hợp hệ thống ghi log chi tiết mọi hành động; rà soát lỗi tràn bộ đệm, memory leak bằng valgrind.
+B: Hoàn thiện ADD_ITEM, DEL_ITEM (chỉ xóa khi chưa đấu giá), BID (bước giá 
+), BUY_NOW và Broadcast thông báo cho phòng.
+Mục tiêu: Mỗi người 6–7 commit; chạy thông toàn bộ luồng đấu giá cơ bản.
+Tuần 4 (07/12 – 13/12): Bộ đếm thời gian (Timer) & Chuẩn bị Thi Giữa kỳ (15/12)
+A & B: Cài đặt và kiểm thử kỹ logic đếm ngược 3 phút + gửi thông báo 3 lần, tự động chuyển vật phẩm tiếp theo trong hàng đợi của phòng.
+Ôn tập lại toàn bộ code socket đã viết để phục vụ bài thi giữa kỳ trên hệ thống Hustack ngày 15/12.
+Mục tiêu: Hoàn thiện 100% tính năng của đồ án.
+Tuần 5 (14/12 – 20/12): Unit Test > 90% & Load Testing
+B: Bổ sung toàn bộ Unit Test cho các nhánh rẽ (edge cases: tố giá thấp hơn mức tối thiểu, xóa vật phẩm đang đấu giá, tham gia 2 phòng cùng lúc, mua ngay khi đang đấu giá...) để gcov đạt > 90%
+coverage.
+A: Viết công cụ Load Test (giả lập 50–200 client kết nối đồng thời, vào phòng và đặt giá liên tục), ghi nhận biểu đồ thông lượng, độ trễ, CPU/RAM.
+Mục tiêu: Đạt trọn các tiêu chí kỹ thuật khắt khe nhất của phần cuối kỳ.
+Tuần 6 (21/12 – 29/12): Viết Báo cáo, Làm Slide & Tập dượt Bảo vệ
+Hoàn thiện file báo cáo Word/PDF, Slide trình bày, quay video demo dự phòng và tập hỏi đáp chéo giữa 2 thành viên.
+4. Phương pháp Học tập & Bí quyết Bảo vệ Đạt Điểm Tối Đa
+Để khi bảo vệ trước giảng viên, cả 2 thành viên đều trả lời trôi chảy mọi câu hỏi (kể cả phần code của bạn cùng nhóm):
+1. Nguyên tắc "Cross-Review" (Đọc chéo code):
+≥10.000đ
+\n--- PAGE 5 ---\nMọi Pull Request của thành viên A phải do thành viên B review và bấm Approve (và ngược lại). Tuyệt đối không để tình trạng "phần này bạn em làm nên em không biết".
+2. Nắm chắc 4 câu hỏi "tủ" giảng viên IT4062 hay hỏi khi chấm:
+Câu 1 (Truyền dòng): "Nếu Client gửi 2 lệnh BID|1|1|50000\r\nBID|1|1|60000\r\n dính vào nhau trong 1 gói TCP, hoặc 1 lệnh bị tách làm 2 lần recv(), Server của em xử lý thế nào?" 
+ Chỉ vào
+hàm đọc recv_buffer tìm ký tự \r\n.
+Câu 2 (I/O Multiplexing & Timer): "Tại sao hàm select() không bị treo vĩnh viễn khi không có ai gửi tin nhắn, mà vẫn đếm ngược được 3 phút để chốt đấu giá?" 
+ Giải thích tham số struct timeval
+timeout (đặt 1 giây) truyền vào select(), mỗi lần select() trả về (dù có sự kiện mạng hay hết timeout 1s) đều gọi hàm check_room_timers().
+Câu 3 (Xử lý rớt mạng / Edge case): "Nếu người đang giữ giá cao nhất bị tắt ngang terminal (disconnect đột ngột) thì phòng đấu giá xử lý ra sao?" 
+ Giải thích cơ chế phát hiện recv() == 0, tự động
+xóa user khỏi phòng, hủy phiên đăng nhập và cập nhật trạng thái.
+Câu 4 (Chịu tải & Coverage): "Em đo coverage 90% bằng công cụ gì? Hệ thống chịu được tối đa bao nhiêu client đồng thời trước khi nghẽn?" 
+ Mở trực tiếp báo cáo gcov/lcov và kết quả chạy file
+Load Test để chứng minh.
+3. Chuẩn bị kịch bản Demo trực tiếp (Live Demo):
+Mở sẵn 3 cửa sổ Terminal (1 Server chạy chế độ --fast-timer, 2–3 Client đại diện cho Chủ phòng và Người đấu giá).
+Trình diễn liền mạch theo đúng thứ tự bảng điểm: Đăng ký 
+ Đăng nhập 
+ Tạo phòng 
+ Liệt kê phòng 
+ Thêm 2 vật phẩm 
+ Xóa 1 vật phẩm chưa đấu giá (và thử xóa vật phẩm đang đấu giá để
+báo lỗi) 
+ Client 2 vào phòng 
+ Tố giá (thử tố thiếu 10.000đ để báo lỗi, sau đó tố hợp lệ) 
+ Đợi đếm ngược 3 lần thông báo chốt đơn 
+ Vật phẩm thứ 2 lên sàn và dùng lệnh Mua ngay 
+ Mở file
+server.log cho thầy xem.
+User prompt: vậy tuần này thì tôi cần thực hiện commit những điểm nào?
+Response: Trong Tuần 1 (từ 15/11 đến 22/11), mục tiêu trọng tâm của nhóm là dựng bộ khung dự án, hoàn thiện tầng giao tiếp mạng (TCP select + xử lý truyền dòng), thiết lập công cụ Unit Test/Coverage và kết
+nối thông suốt giữa Client và Server.
+Để đáp ứng quy định tối thiểu 5 commit/tuần cho mỗi thành viên, mỗi commit cách nhau ít nhất 30 phút, bạn (Thành viên A - phụ trách Kiến trúc & Tầng mạng) và bạn cùng nhóm (Thành viên B - phụ trách
+Nghiệp vụ & Client) có thể chia nhỏ các đầu việc thành chuỗi commit cụ thể dưới đây.
+1. Danh sách 6 Commit cho bạn trong Tuần 1 (Thành viên A)
+Bạn nên trải đều các commit này trong tuần (ví dụ: Thứ 2, Thứ 4, Thứ 6, Thứ 7) và đảm bảo khoảng cách giữa 2 lần git commit liên tiếp tối thiểu 30–45 phút:
+1. Commit 1: Khởi tạo cấu trúc Repository & Build System (Makefile)
+Nội dung: Tạo thư mục src/, include/, tests/, logs/, docs/; viết Makefile hỗ trợ biên dịch server, client và cờ --coverage (-fprofile-arcs -ftest-coverage) phục vụ đo coverage sau này.
+Message gợi ý: chore(init): setup project directory structure and Makefile with coverage flags
+2. Commit 2: Định nghĩa Giao thức Ứng dụng & Cấu trúc Dữ liệu chung (protocol.h, types.h)
+Nội dung: Khai báo các hằng số mã lệnh (REGISTER, LOGIN, BID, BUY_NOW...), mã lỗi (ERR_INVALID_BID, ERR_ROOM_FULL...), ký tự kết thúc gói \r\n và các struct cơ bản (ClientSession, User,
+AuctionRoom, AuctionItem).
+Message gợi ý: feat(protocol): define application commands, error codes, and core structs
+3. Commit 3: Cài đặt Bộ đệm Xử lý Truyền dòng (stream_buffer.c)
+Nội dung: Viết hàm nhận dữ liệu vào bộ đệm riêng của từng client (recv_buffer) và hàm tách từng thông điệp hoàn chỉnh kết thúc bằng \r\n (xử lý triệt để lỗi dính gói và phân mảnh gói TCP để ăn
+trọn 1 điểm tiêu chí này).
+→
+→
+→
+→
+→
+→
+→
+→
+→
+→
+→
+→
+→
+→
+\n--- PAGE 6 ---\nMessage gợi ý: feat(network): implement stream framing buffer to handle TCP sticky/fragmented packets
+4. Commit 4: Viết Unit Test cho Bộ đệm Truyền dòng (test_stream.c)
+Nội dung: Tích hợp thư viện Unity (hoặc file test C chuẩn), viết các test case giả lập: 1 lần recv nhận 2 lệnh dính nhau, 1 lệnh bị cắt làm 3 lần recv mới đủ \r\n, và tràn bộ đệm.
+Message gợi ý: test(network): add unit tests for stream framing and packet fragmentation
+5. Commit 5: Cài đặt Server I/O Multiplexing dùng select() (server.c)
+Nội dung: Tạo TCP listener socket, quản lý mảng ClientSession, dùng select() với timeout = 1 giây để vừa chấp nhận kết nối mới, vừa đọc dữ liệu từ các client đang kết nối và phản hồi PONG /
+ECHO kiểm tra luồng.
+Message gợi ý: feat(server): implement non-blocking TCP server core using select with 1s timeout
+6. Commit 6: Hệ thống Ghi Log Hoạt động (logger.c)
+Nội dung: Viết module ghi log ra file logs/server.log kèm thời gian thực [YYYY-MM-DD HH:MM:SS], IP/Socket của client, hành động và trạng thái kết quả (đáp ứng tiêu chí 1 điểm "Ghi log hoạt
+động").
+Message gợi ý: feat(logger): implement timestamped file activity logger
+2. Danh sách 5 Commit tương ứng cho bạn cùng nhóm (Thành viên B)
+Để cả 2 thành viên đều có đủ tối thiểu 5 commit trong tuần đầu tiên, bạn cùng nhóm sẽ làm song song trên nhánh riêng và commit các phần sau:
+1. Commit 1: chore(ci): add GitHub Actions workflow for automated build and gcov check (Cấu hình CI tự động chạy test mỗi khi push).
+2. Commit 2: feat(protocol): implement request string parser and response formatter (Hàm tách tham số lệnh theo dấu | và đóng gói chuỗi phản hồi).
+3. Commit 3: test(protocol): add unit tests for command parser and edge cases (Test tách chuỗi thiếu tham số, sai định dạng).
+4. Commit 4: feat(client): build CLI client skeleton using select for concurrent stdin and socket I/O (Dựng khung Client dùng select() để vừa nhập lệnh từ bàn phím, vừa nhận tin nhắn
+từ Server mà không bị chặn).
+5. Commit 5: feat(auth): implement user file storage and registration logic (Viết hàm đọc/ghi danh sách tài khoản ra file data/users.txt và kiểm tra trùng tên đăng nhập).
+3. Checklist kiểm tra trước khi kết thúc Tuần 1 (Chủ nhật 22/11)
+Tạo Public GitHub Repo và dán link vào file Google Sheet của lớp ngay hôm nay.
+Kiểm tra lịch sử Commit trên GitHub:
+Thành viên A có 
+ commit, Thành viên B có 
+ commit.
+Nhìn vào timestamp của từng commit (dùng lệnh git log --pretty=format:"%h - %an, %ai : %s"), đảm bảo không có 2 commit nào của cùng một người cách nhau dưới 30 phút.
+Chạy thử tích hợp cuối tuần: Mở 1 terminal chạy ./server và 2 terminal chạy ./client, gõ lệnh từ Client gửi sang Server, kiểm tra Server tách đúng từng dòng lệnh và ghi lại vào logs/server.log.
+User prompt: viết là viết bằng ngôn ngữ C hả?
+Response: Đúng rồi, toàn bộ hệ thống (cả Server và Client) nên viết bằng ngôn ngữ C trên môi trường Linux (Ubuntu WSL) — giống hệt môi trường và các bài thực hành môn IT4062 (Lập trình mạng) mà
+bạn đang làm trên lớp.
+≥5
+≥5
+\n--- PAGE 7 ---\nDưới đây là 3 lý do chính khiến C là lựa chọn chuẩn xác và an toàn nhất cho môn học này:
+1. Đúng chuẩn giảng dạy và thi cử của IT4062:
+Toàn bộ bài giảng, code mẫu (forking_server.c, preforking_server.c, html.c, select) và kỳ thi giữa kỳ trên hệ thống Hustack đều dùng C POSIX Socket trên Linux.
+Các tiêu chí chấm điểm như "Xử lý truyền dòng" hay "Cài đặt cơ chế vào/ra socket trên server" được thiết kế bám sát trực tiếp vào các hàm hệ thống của C (socket, bind, listen, accept, recv, send,
+select/poll) mà thầy đã dạy.
+2. Dễ dàng đạt tiêu chí Unit Test > 90% Coverage:
+Với C, bạn chỉ cần thêm cờ --coverage vào lệnh biên dịch gcc và dùng công cụ gcov / lcov có sẵn trên Ubuntu để xuất trực tiếp báo cáo độ phủ code (line/branch coverage) rất trực quan khi bảo vệ.
+Có thể dùng thư viện Unit Test siêu nhẹ cho C là Unity (chỉ gồm 2 file unity.c và unity.h copy thẳng vào thư mục tests/, không cần cài đặt phức tạp).
+3. Tận dụng lại được ngay code đã học:
+Bạn có thể tái sử dụng trực tiếp khung select() server, hàm Append() nối chuỗi động, cách đọc/ghi file và xử lý chuỗi trong các bài thực hành vừa rồi để ráp thành dự án mà không phải học thêm cú
+pháp mới.
+(Lưu ý nhỏ: Riêng phần Load Test — tool giả lập hàng trăm client kết nối đồng thời để đo chịu tải — bạn có thể viết bằng C luôn hoặc dùng Python (socket + threading/asyncio) để viết script bắn request cho
+nhanh cũng được, miễn là phần lõi Server và Client của dự án viết bằng C).
+User prompt: liệu có thể xử lý bằng 1 ngôn ngữ nào khác không hay kết hợp giữa FE với BE với 2 ngôn ngữ khác nhau?
+Response: Hoàn toàn có thể dùng ngôn ngữ khác (như C++, Go, Rust, Python, Java, Node.js) hoặc tách riêng Backend (C) + Frontend (Web/Desktop bằng ngôn ngữ khác), miễn là bạn tuân thủ đúng bản
+chất kỹ thuật của môn học.
+Tuy nhiên, trước khi quyết định đổi ngôn ngữ hoặc làm thêm giao diện đồ họa (FE), bạn cần cân nhắc kỹ 4 yếu tố then chốt dưới đây để không tự làm khó mình khi chấm điểm và bảo vệ:
+1. Ràng buộc cốt lõi của môn Lập trình mạng (IT4062)
+Dù chọn ngôn ngữ nào, đồ án của bạn bắt buộc phải lập trình trực tiếp ở tầng Transport (Raw TCP/UDP Socket) chứ không được dùng các framework che giấu tầng mạng (như Express.js, Spring Boot,
+FastAPI hay thư viện Socket.IO có sẵn):
+Nếu dùng C++, Go, Rust, Java (java.net.Socket), hoặc Python (socket + select/asyncio): Vẫn hợp lệ nếu bạn tự quản lý kết nối TCP, tự xử lý cắt/ghép luồng byte (stream framing), tự thiết kế giao thức
+tầng ứng dụng và tự cài đặt cơ chế I/O multiplexing / đa luồng.
+Cảnh báo rủi ro: Một số giảng viên hướng dẫn IT4062 mặc định chấm trên môi trường Linux với C/C++ (để đồng bộ với bài thi giữa kỳ trên Hustack). Nếu muốn dùng ngôn ngữ khác ngoài C/C++, bạn phải
+hỏi xác nhận giảng viên trước khi làm để tránh bị trừ điểm hoặc từ chối chấm.
+2. Có nên kết hợp Backend (C) + Frontend (Web / GUI) bằng ngôn ngữ khác không?
+Đây là hướng đi rất hay để ăn điểm cộng thẩm mỹ khi demo, nhưng có một cái bẫy kỹ thuật lớn về giao thức mà bạn phải biết cách giải quyết:
+Vấn đề kỹ thuật: Trình duyệt Web (React, Vue, HTML/JS) không thể mở kết nối Raw TCP Socket trực tiếp tới Server C của bạn do rào cản bảo mật của trình duyệt (trình duyệt chỉ hỗ trợ HTTP hoặc
+WebSocket).
+3 kiến trúc kết hợp khả thi nếu muốn có giao diện đẹp:
+\n--- PAGE 8 ---\nKiến trúc
+Cách hoạt động
+Mức độ phù hợp
+1. Server C + Client CLI C + Client GUI
+(Python Tkinter / PyQt / JavaFX)
+Server viết bằng C (thuần TCP Socket). Bạn làm thêm một app Client giao diện đồ họa bằng
+Python hoặc Java kết nối thẳng TCP tới Server C qua cùng bộ giao thức COMMAND|param\r\n.
+Khuyên dùng nhất. Không cần lớp trung gian, giữ nguyên
+100% chuẩn TCP Socket, giao diện bấm nút trực quan khi
+demo.
+2. Server C + WebSocket Bridge
+(Node.js/Python) + Web FE (React/HTML)
+Server lõi bằng C mở TCP Socket. Một service cầu nối nhỏ bằng Node.js/Python nhận
+WebSocket từ trình duyệt rồi chuyển tiếp sang TCP Socket của Server C.
+Đẹp mắt nhất khi trình chiếu, nhưng tốn thêm công viết lớp
+cầu nối và dễ bị hỏi xoáy về luồng gói tin.
+3. Thuần C / C++ (Cả Server và Client
+Terminal có màu sắc/khung TUI)
+Dùng C/C++ cho cả hai đầu, dùng thư viện ncurses hoặc mã màu ANSI để chia khung màn hình
+terminal (khung chat/log bên trên, khung nhập lệnh bên dưới).
+An toàn, nhẹ và nhanh nhất, tập trung 100% thời gian vào
+nghiệp vụ đấu giá và đạt >90% Unit Test.
+3. Bảng so sánh nhanh nếu chọn ngôn ngữ cho Backend
+Ngôn ngữ
+Ưu điểm cho đồ án này
+Nhược điểm / Rủi ro
+C (Khuyên
+dùng)
+Đúng chuẩn bài giảng, tận dụng ngay code mẫu (select, fork, pthread), dễ xuất báo cáo gcov > 90%,
+không bao giờ bị thầy bắt bẻ về ngôn ngữ.
+Quản lý chuỗi và bộ nhớ (malloc/free) thủ công, dễ lỗi Segmentation Fault
+nếu không test kỹ.
+C++
+Giữ nguyên được toàn bộ hàm POSIX Socket của C nhưng có std::string, std::vector, std::map giúp
+xử lý danh sách phòng/vật phẩm nhàn hơn C gấp 3 lần.
+Cần chú ý cấu hình gcov cho các file .cpp để đo coverage chính xác.
+Python / Go
+Viết logic nghiệp vụ, xử lý chuỗi và đa luồng cực nhanh, ít lỗi bộ nhớ.
+Dễ bị giảng viên đánh giá là "dùng thư viện cấp cao làm mất bản chất lập trình
+socket" nếu không được cho phép trước.
+4. Lời khuyên thực tế cho nhóm 2 người
+Với quỹ thời gian khoảng 5–6 tuần vừa phải làm đủ 13 tiêu chí chức năng, vừa phải viết Unit Test đạt > 90% coverage, làm Load Test, viết Báo cáo + Slide, và ôn thi Giữa kỳ ngày 15/12:
+1. Tốt nhất nên dùng C (hoặc C++ thuần socket POSIX) cho toàn bộ phần Server và một bản Client CLI chuẩn để đảm bảo 100% đúng chuẩn môn học và dễ đạt >90% code coverage.
+2. Nếu dư thời gian ở Tuần 4–5, một thành viên có thể viết thêm một Client giao diện (GUI) bằng Python (tkinter + thư viện socket chuẩn) kết nối thẳng vào Server C đó. Lúc bảo vệ, bạn mở song song 1
+Client C trên Terminal và 1 Client Python giao diện đồ họa cùng vào một phòng đấu giá — cách này vừa chứng minh giao thức TCP của bạn độc lập nền tảng, vừa gây ấn tượng mạnh với hội đồng chấm mà
+không làm phình to phạm vi code cần test của Server.
+User prompt: vậy hãy giúp tôi triển khai kế hoạch theo cách số 1 đi, đầu tiên là tạo github tên gì, viết phần README.md với nội dung như thế nào, và thực hiện các commit đầu tiên là những commit nào để đạt
+được 5 commit/tuần và mỗi tuần cách nhau 30 mins? hãy chỉ cho tôi chi tiết từng bước
+Response: Dưới đây là hướng dẫn triển khai chi tiết Bước 1 theo kiến trúc Cách 1 (Server C + Client CLI C + Client GUI Python Tkinter) để bạn và thành viên còn lại bắt tay vào làm ngay trong tối nay và tuần
+này, đảm bảo chuẩn quy định Public GitHub repo, tối thiểu 5 commit/tuần/người, mỗi commit cách nhau tối thiểu 30 phút.
+Bước 1: Tạo GitHub Repository & Cấu trúc Thư mục
+1. Đặt tên Repository (Public):
+Tên gợi ý chuẩn mực, dễ nhận diện khi dán vào Google Sheet của lớp: IT4062-Online-Auction-System (hoặc IT4062-Auction-Socket-C)
+Visibility: Chọn Public.
+Add a README file: Có thể tích chọn để tạo luôn Commit #1 ngay trên giao diện GitHub.
+\n--- PAGE 9 ---\nAdd .gitignore: Chọn template C (sau đó bổ sung thêm các đuôi file coverage như *.gcno, *.gcda, *.gcov, *.info, coverage/).
+2. Dán link vào Google Sheet:
+Copy URL [https://github.com/](https://github.com/)<username>/IT4062-Online-Auction-System dán ngay vào sheet của lớp.
+3. Cấu trúc thư mục chuẩn của dự án:
+IT4062-Online-Auction-System/
+├── .github/
+│   └── workflows/
+│       └── ci.yml           # Tự động build, chạy Unit Test & đo Coverage > 90%
+├── include/                 # Các file header (.h)
+│   ├── protocol.h
+│   ├── stream_buffer.h
+│   ├── auth.h
+│   ├── room.h
+│   └── logger.h
+├── src/                     # Mã nguồn Server & Client CLI bằng C
+│   ├── server/
+│   │   ├── main.c
+│   │   ├── stream_buffer.c
+│   │   ├── protocol.c
+│   │   ├── auth.c
+│   │   ├── room.c
+│   │   └── logger.c
+│   └── client_cli/
+│       └── client.c
+├── client_gui/              # Ứng dụng Client giao diện đồ họa (Python Tkinter)
+│   ├── main_gui.py
+│   └── net_client.py
+├── tests/                   # Unit Test (Unity) & Load Test
+│   ├── unity/
+│   ├── test_stream.c
+│   ├── test_protocol.c
+│   ├── test_auth.c
+│   ├── test_room.c
+│   └── load_test.py
+├── data/                    # Lưu trữ dữ liệu tài khoản (users.txt)
+├── logs/                    # Lưu file server.log
+├── docs/                    # Báo cáo, Slide, Sơ đồ kiến trúc
+├── Makefile
+├── .gitignore
+└── README.md
+Bước 2: Nội dung chuẩn cho file README.md
+Bạn copy toàn bộ nội dung dưới đây dán vào file README.md ở thư mục gốc của repo (đây là bộ mặt của dự án khi giảng viên chấm điểm):
+# Hệ thống Đấu giá Trực tuyến (Online Auction System) - IT4062
+Dự án cuối kỳ môn **Lập trình mạng (IT4062)** xây dựng hệ thống đấu giá trực tuyến theo mô hình Client-Server sử dụng lập trình Socket TCP trên môi trường Linux.
+## 1. Thành viên nhóm
+\n--- PAGE 10 ---\n| STT | Họ và tên | MSSV | Vai trò & Phân công chính |
+| :--- | :--- | :--- | :--- |
+| 1 | Nguyễn Đức Thịnh | 20235841 | Kiến trúc mạng (`select`), Xử lý truyền dòng, Quản lý tài khoản/phiên, Logger, Load Test |
+| 2 | [Tên thành viên 2] | [MSSV 2] | Nghiệp vụ phòng & vật phẩm đấu giá, Bộ đếm thời gian (Timer), Client CLI & GUI, Unit Test (>90%) |
+## 2. Kiến trúc & Công nghệ sử dụng
+* **Server (Core):** Ngôn ngữ **C** (POSIX Socket), sử dụng kỹ thuật **I/O Multiplexing (`select()`)** kết hợp Timeout 1s để phục vụ đồng thời nhiều client và quản lý bộ đế
+* **Xử lý truyền dòng (Stream Framing):** Bộ đệm nhận riêng cho từng phiên kết nối (`recv_buffer`), phân tách thông điệp bằng ký tự `\r\n` (CRLF) chống dính gói và phân mản
+* **Client:**
+ * **Client CLI (C):** Giao diện dòng lệnh đa luồng/non-blocking đọc đồng thời `stdin` và `socket`.
+ * **Client GUI (Python Tkinter):** Giao diện đồ họa kết nối trực tiếp tới Server C qua Raw TCP Socket theo cùng giao thức ứng dụng.
+* **Kiểm thử & CI/CD:** Unit Test với **Unity**, đo độ phủ mã nguồn bằng **`gcov` / `lcov`** (mục tiêu > 90% coverage)[cite: 2], tích hợp tự động qua **GitHub Actions**.
+## 3. Các chức năng chính
+1. Đăng ký, đăng nhập, đăng xuất và quản lý phiên người dùng (chống đăng nhập trùng lặp, tự động dọn dẹp khi mất kết nối).
+2. Tạo phòng đấu giá, liệt kê danh sách phòng, tham gia / rời phòng (mỗi thời điểm tối đa 1 phòng/người).
+3. Đăng bán vật phẩm (tên, mô tả, giá khởi điểm, giá mua ngay) và rút vật phẩm khi chưa lên sàn.
+4. Đấu giá trực tuyến: Bước giá tối thiểu `10.000 VNĐ`, cập nhật giá real-time tới toàn bộ thành viên trong phòng.
+5. Tự động đếm ngược 3 phút sau mỗi lượt tố giá hợp lệ; gửi thông báo cảnh báo 3 lần trước khi chốt đơn và chuyển vật phẩm tiếp theo.
+6. Mua ngay vật phẩm (Buy Now) không cần chờ hết giờ.
+7. Ghi log toàn bộ hoạt động hệ thống có dấu thời gian ra file `logs/server.log`.
+## 4. Hướng dẫn Biên dịch & Chạy chương trình
+### Yêu cầu môi trường
+* Hệ điều hành: Linux / Ubuntu (hoặc WSL2)
+* Trình biên dịch: `gcc`, `make`, `lcov`
+* Python 3.8+ (tích hợp sẵn `tkinter` để chạy Client GUI)
+### Biên dịch và Khởi chạy
+```bash
+# Biên dịch Server và Client CLI
+make all
+# Chạy Server (mặc định cổng 8080)
+./bin/server 8080
+# Chạy Server ở chế độ rút gọn thời gian (dùng khi demo/test)
+./bin/server 8080 --fast-timer
+# Chạy Client CLI (C)
+./bin/client 127.0.0.1 8080
+# Hoặc chạy Client GUI (Python)
+python3 client_gui/main_gui.py
+5. Chạy Unit Test & Kiểm tra Coverage (> 90%)
+make test
+make coverage
+---
+\n--- PAGE 11 ---\n### Bước 3: Lịch trình các Commit đầu tiên trong Tuần 1 (Chuẩn ≥ 5 commit/người & cách nhau > 30 phút)
+Vì hôm nay là **Chủ nhật 15/11/2026**, nếu muốn có ngay **5 commit trong ngày hôm nay** (hoặc chia đều trong tuần tới), bạn chỉ cần tuân thủ nguyên tắc: **Mỗi lần commit cá
+Dưới đây là kịch bản **5 commit đầu tiên** kèm thời gian gợi ý và nội dung code thực tế để bạn thực hiện ngay:
+#### **Commit 1 (Ví dụ lúc 20:45): Khởi tạo Repo & `README.md`**
+* Tạo repo trên GitHub, thêm `README.md` và `.gitignore`.
+* Clone về máy và tạo nhánh làm việc:
+ ```bash
+ git clone https://github.com/<username>/IT4062-Online-Auction-System.git
+ cd IT4062-Online-Auction-System
+ git checkout -b dev
+ git checkout -b feat/thinh-network-core
+Commit 2 (Ví dụ lúc 21:25 — cách Commit 1: 40 phút): Cấu trúc thư mục & Makefile
+Tạo các thư mục include/, src/server/, src/client_cli/, tests/, logs/, data/.
+Tạo file Makefile với các target all, clean, test, coverage.
+Thực hiện commit:
+git add .
+git commit -m "chore(build): setup directory structure and Makefile with gcov support"
+git push -u origin feat/thinh-network-core
+Commit 3 (Ví dụ lúc 22:05 — cách Commit 2: 40 phút): Định nghĩa Giao thức (include/protocol.h)
+Viết file include/protocol.h định nghĩa các mã lệnh (CMD_REGISTER, CMD_LOGIN, CMD_BID, CMD_BUY_NOW...), mã phản hồi (OK, ERR), ký tự phân tách \r\n và kích thước tối đa của buffer (BUFFER_SIZE
+4096).
+Thực hiện commit:
+git add include/protocol.h
+git commit -m "feat(protocol): define application protocol commands and constants"
+git push
+Commit 4 (Sáng thứ Hai hoặc cách Commit 3 > 35 phút): Cài đặt Bộ đệm Xử lý Truyền dòng (stream_buffer.h & stream_buffer.c)
+Viết struct StreamBuffer và hàm stream_push() + stream_pop_line() để ghép dữ liệu từ recv() và cắt từng dòng lệnh hoàn chỉnh kết thúc bằng \r\n.
+Thực hiện commit:
+git add include/stream_buffer.h src/server/stream_buffer.c
+git commit -m "feat(network): implement TCP stream framing buffer for CRLF messages"
+git push
+Commit 5 (Cách Commit 4 > 35 phút): Viết Unit Test cho Xử lý Truyền dòng (tests/test_stream.c)
+Tải 2 file unity.h và unity.c bỏ vào tests/unity/.
+\n--- PAGE 12 ---\nViết tests/test_stream.c test các trường hợp: gói tin bị dính làm 2 lệnh, gói tin bị cắt lẻ từng byte, và lệnh quá dài tràn buffer.
+Chạy make test && make coverage xác nhận module stream_buffer.c đạt 100% coverage.
+Thực hiện commit:
+git add tests/
+git commit -m "test(network): add unit tests for stream buffer framing with 100% coverage"
+git push
+Commit 6 (Cách Commit 5 > 35 phút): Dựng khung Server select() (src/server/main.c)
+Viết vòng lặp select() lắng nghe cổng 8080, chấp nhận kết nối mới, gắn StreamBuffer cho từng client và phản hồi OK|CONNECTED\r\n.
+Tạo Pull Request trên GitHub từ feat/thinh-network-core -> dev -> main để giảng viên nhìn thấy commit trên nhánh chính.
+Mẹo nhỏ để không bao giờ vi phạm luật Commit của môn học
+1. Kiểm tra thời gian trước khi commit: Luôn chạy lệnh git log -n 2 --format="%h %ai %s" để xem commit gần nhất của mình lúc mấy giờ, đảm bảo cách hiện tại tối thiểu 35 phút.
+2. Thành viên 2 làm tương tự trên nhánh riêng (feat/member2-client-gui):
+Commit 1: Thêm cấu trúc khung client_gui/net_client.py (kết nối TCP Socket tới Server C).
+Commit 2: Thiết kế giao diện đăng nhập/đăng ký bằng Tkinter (client_gui/main_gui.py).
+Commit 3: Viết bộ phân tích chuỗi lệnh src/server/protocol.c.
+Commit 4: Viết Unit Test cho protocol.c (tests/test_protocol.c).
+Commit 5: Viết khung Client CLI bằng C (src/client_cli/client.c).
+Bạn muốn tôi viết sẵn code mẫu chuẩn chỉnh cho Makefile, include/protocol.h và src/server/stream_buffer.c để bạn bắt đầu ngay Commit 2, 3, 4 không?
+User prompt: nội dung của Makefile viết thế nào?
+Response: Dưới đây là nội dung chuẩn chỉnh cho file Makefile đặt ở thư mục gốc của dự án IT4062-Online-Auction-System.
+File này được thiết kế để đáp ứng đầy đủ các nhu cầu từ lúc bắt đầu (Tuần 1) cho tới khi hoàn thiện (Unit Test, đo Coverage > 90% bằng gcov/lcov và dọn dẹp file rác):
+# Trình biên dịch và cờ cơ bản
+CC = gcc
+CFLAGS = -Wall -Wextra -g -Iinclude
+COV_FLAGS = --coverage -O0
+# Các thư mục dự án
+SRC_DIR = src
+SERVER_DIR = $(SRC_DIR)/server
+CLIENT_DIR = $(SRC_DIR)/client_cli
+TEST_DIR = tests
+BIN_DIR = bin
+BUILD_DIR = build
+COV_DIR = coverage
+\n--- PAGE 13 ---\n# Tự động quét danh sách file nguồn (.c)
+SERVER_SRCS = $(wildcard $(SERVER_DIR)/*.c)
+CLIENT_SRCS = $(wildcard $(CLIENT_DIR)/*.c)
+# Lọc bỏ main.c của server khi biên dịch Unit Test để tránh trùng hàm main()
+CORE_SRCS = $(filter-out $(SERVER_DIR)/main.c, $(SERVER_SRCS))
+TEST_SRCS = $(wildcard $(TEST_DIR)/*.c) $(wildcard $(TEST_DIR)/unity/*.c)
+# File thực thi đầu ra
+SERVER_BIN = $(BIN_DIR)/server
+CLIENT_BIN = $(BIN_DIR)/client
+TEST_BIN = $(BIN_DIR)/test_runner
+# Mặc định biên dịch cả Server và Client CLI
+all: dirs $(SERVER_BIN) $(CLIENT_BIN)
+# Tạo sẵn các thư mục cần thiết nếu chưa tồn tại
+dirs:
+@mkdir -p $(BIN_DIR) $(BUILD_DIR) logs data
+# Biên dịch Server
+$(SERVER_BIN): $(SERVER_SRCS)
+$(CC) $(CFLAGS) $(SERVER_SRCS) -o $(SERVER_BIN)
+# Biên dịch Client CLI
+$(CLIENT_BIN): $(CLIENT_SRCS)
+$(CC) $(CFLAGS) $(CLIENT_SRCS) -o $(CLIENT_BIN)
+# Biên dịch và chạy Unit Test kèm cờ đo Coverage
+test: dirs
+@if [ -z "$(wildcard $(TEST_DIR)/*.c)" ]; then \
+echo "Chưa có file test nào trong thư mục $(TEST_DIR)/"; \
+else \
+$(CC) $(CFLAGS) $(COV_FLAGS) $(CORE_SRCS) $(TEST_SRCS) -I$(TEST_DIR)/unity -o $(TEST_BIN); \
+./$(TEST_BIN); \
+fi
+# Xuất báo cáo độ phủ mã nguồn (Coverage > 90%) bằng gcov và lcov
+coverage: test
+@mkdir -p $(COV_DIR)
+gcov -o $(BIN_DIR) $(CORE_SRCS)
+@mv -f *.gcov $(COV_DIR)/ 2>/dev/null || true
+@if command -v lcov >/dev/null 2>&1; then \
+lcov --capture --directory $(BIN_DIR) --output-file $(COV_DIR)/coverage.info; \
+lcov --remove $(COV_DIR)/coverage.info '/usr/*' '*/tests/*' --output-file $(COV_DIR)/coverage.info; \
+lcov --list $(COV_DIR)/coverage.info; \
+genhtml $(COV_DIR)/coverage.info --output-directory $(COV_DIR)/html; \
+echo "Báo cáo HTML đã được xuất tại: $(COV_DIR)/html/index.html"; \
+else \
+echo "Đã chạy gcov xong. Cài thêm 'sudo apt install lcov' để xem báo cáo HTML trực quan."; \
+fi
+# Dọn dẹp toàn bộ file biên dịch và file coverage tạm
+\n--- PAGE 14 ---\nclean:
+rm -rf $(BIN_DIR) $(BUILD_DIR) $(COV_DIR) *.gcov *.gcno *.gcda
+.PHONY: all dirs test coverage clean
+Các điểm thông minh trong Makefile này (Rất có lợi cho bạn):
+1. Tự động nhận diện file mới (wildcard):
+Khi bạn hoặc thành viên 2 thêm các file .c mới vào src/server/ (ví dụ stream_buffer.c, auth.c, room.c...) hoặc thêm file test mới vào tests/, Makefile sẽ tự động gom vào biên dịch mà không
+cần sửa lại Makefile.
+2. Tách biệt main.c khi chạy Unit Test (filter-out):
+File src/server/main.c chứa vòng lặp select() và hàm main() của Server, còn file test chứa hàm main() của bộ test. Dòng CORE_SRCS = $(filter-out $(SERVER_DIR)/main.c,
+$(SERVER_SRCS)) tự động loại bỏ main.c của server để biên dịch test không bao giờ bị lỗi multiple definition of main.
+3. An toàn ngay từ Tuần 1:
+Lệnh make test có kiểm tra trước nếu thư mục tests/ chưa có file .c nào thì sẽ báo nhẹ nhàng chứ không báo lỗi build đỏ trên GitHub Actions.
+4. Hỗ trợ cả gcov (dòng lệnh) và lcov (giao diện web HTML):
+Khi chạy make coverage, hệ thống vừa in tỷ lệ phần trăm từng file ngay trên Terminal, vừa tạo file coverage/html/index.html có tô màu xanh/đỏ từng dòng code để bạn chụp ảnh đưa vào báo cáo
+hoặc mở trực tiếp cho giảng viên xem lúc bảo vệ.
+Cách sử dụng nhanh trên Terminal:
+make (hoặc make all): Biên dịch ra ./bin/server và ./bin/client.
+make test: Biên dịch và chạy toàn bộ Unit Test.
+make coverage: Chạy test và xuất thống kê độ phủ mã nguồn.
+make clean: Xóa sạch file thực thi và file rác coverage trước khi kiểm tra build lại từ đầu.
+(Lưu ý: Trong Makefile, phần thụt đầu dòng bên dưới các target như @mkdir, $(CC), rm bắt buộc phải là ký tự Tab, không dùng dấu cách Space để tránh lỗi missing separator của make).
+User prompt: còn file ci.yml thì viết như thế nào?
+Response: Dưới đây là nội dung chuẩn chỉnh cho file .github/workflows/ci.yml để tích hợp GitHub Actions vào dự án của bạn.
+File này được cấu hình đồng bộ hoàn toàn với Makefile vừa tạo ở bước trước: mỗi khi bạn hoặc thành viên 2 push code hoặc tạo Pull Request lên các nhánh (main, dev, feat/*), GitHub sẽ tự động tạo máy ảo
+Ubuntu, cài đặt gcc và lcov, biên dịch toàn bộ chương trình, chạy Unit Test và xuất bảng thống kê độ phủ mã nguồn (Coverage) ngay trên tab Actions của GitHub.
+Nội dung file .github/workflows/ci.yml
+name: C Build, Unit Test & Coverage CI
+on:
+ push:
+   branches: [ main, dev, 'feat/**' ]
+ pull_request:
+\n--- PAGE 15 ---\n   branches: [ main, dev ]
+jobs:
+ build-and-test:
+   name: Build & Run Unit Tests (Ubuntu)
+   runs-on: ubuntu-latest
+   steps:
+     - name: 1. Checkout mã nguồn
+       uses: actions/checkout@v4
+     - name: 2. Cài đặt công cụ biên dịch và đo Coverage (gcc, make, lcov)
+       run: |
+         sudo apt-get update
+         sudo apt-get install -y build-essential lcov
+     - name: 3. Biên dịch Server và Client CLI
+       run: |
+         make all
+     - name: 4. Chạy Unit Test và Xuất báo cáo Coverage
+       run: |
+         make coverage
+     - name: 5. Lưu trữ báo cáo Coverage HTML (Artifacts)
+       if: always()
+       uses: actions/upload-artifact@v4
+       with:
+         name: coverage-report-html
+         path: coverage/html
+         if-no-files-found: ignore
+Các điểm hữu ích của file ci.yml này:
+1. Chạy tự động trên mọi nhánh làm việc (main, dev, feat/**):
+Khi bạn đang phát triển trên nhánh riêng feat/thinh-network-core, mỗi lần git push đều được GitHub kiểm tra tự động ngay lập tức xem code có bị lỗi biên dịch hoặc làm hỏng test cũ không.
+2. Tương thích từ Tuần 1 đến Tuần 6:
+Ở Bước 4 (make coverage), vì Makefile đã kiểm tra sẵn nếu chưa có file test thì chỉ in thông báo chứ không thoát lỗi, nên ngay từ Tuần 1 (khi mới dựng khung), dấu tích xanh (Pass) trên GitHub vẫn
+sáng đẹp.
+Từ khi bạn thêm file test vào tests/, bước này sẽ tự động chạy bộ test Unity và in bảng phần trăm dòng code được bao phủ (line coverage) ngay trong log của GitHub Actions để chứng minh tiêu chí
+Coverage > 90%.
+3. Tự động đóng gói báo cáo HTML (upload-artifact):
+Ở Bước 5, báo cáo web trực quan coverage/html được lưu lại thành file zip trên trang kết quả của mỗi lần chạy GitHub Actions, bạn có thể tải về bất cứ lúc nào để đưa ảnh minh chứng vào file báo
+cáo cuối kỳ.
+Cách tạo file này trong dự án của bạn:
+Trên Terminal (tại thư mục gốc của repo), bạn chạy lệnh tạo thư mục và mở file:
+\n--- PAGE 16 ---\nmkdir -p .github/workflows
+nano .github/workflows/ci.yml
+Dán toàn bộ nội dung trên vào, nhấn Ctrl + O 
+ Enter để lưu, và Ctrl + X để thoát.
+Sau khi tạo xong, bạn nhớ kiểm tra thời gian so với commit trước đó (git log -n 1 --format="%ai") để đảm bảo đã đủ > 30 phút rồi mới thực hiện commit nhé:
+git add .github/workflows/ci.yml
+git commit -m "chore(ci): add GitHub Actions workflow for automated build and coverage"
+git push
+User prompt: khi push file ci.yml lên thì workflow báo lỗi ngay như này thì nên sửa lại như thế nào?
+Response: Lỗi này xảy ra vì trong thư mục src/server/ và src/client_cli/ của bạn chưa có bất kỳ file mã nguồn .c nào khi chạy make all, nên biến $(SERVER_SRCS) bị rỗng và gcc báo fatal error: no
+input files.
+Bạn có 2 cách để sửa triệt để:
+Cách 1: Tạo sẵn bộ khung main.c tối thiểu cho Server và Client (Khuyên dùng)
+Cách này vừa giúp xanh pipeline ngay lập tức, vừa tính luôn là 1 commit code hợp lệ cho tuần này.
+1. Tạo file src/server/main.c:
+#include <stdio.h>
+int main() {
+   printf("Online Auction Server initialized.\n");
+   return 0;
+}
+2. Tạo file src/client_cli/client.c:
+#include <stdio.h>
+int main() {
+   printf("Online Auction CLI Client initialized.\n");
+   return 0;
+}
+Cách 2: Cập nhật Makefile để tự bỏ qua nếu chưa có file .c
+Để Makefile an toàn ngay cả khi một bên chưa đẩy code, bạn sửa lại phần $(SERVER_BIN) và $(CLIENT_BIN) trong Makefile như sau:
+# Biên dịch Server (bỏ qua nếu chưa có file .c)
+$(SERVER_BIN): $(SERVER_SRCS)
+@if [ -z "$(SERVER_SRCS)" ]; then \
+echo "Chưa có file nguồn trong $(SERVER_DIR)/"; \
+else \
+$(CC) $(CFLAGS) $(SERVER_SRCS) -o $(SERVER_BIN); \
+fi
+# Biên dịch Client CLI (bỏ qua nếu chưa có file .c)
+→
+\n--- PAGE 17 ---\n$(CLIENT_BIN): $(CLIENT_SRCS)
+@if [ -z "$(CLIENT_SRCS)" ]; then \
+echo "Chưa có file nguồn trong $(CLIENT_DIR)/"; \
+else \
+$(CC) $(CFLAGS) $(CLIENT_SRCS) -o $(CLIENT_BIN); \
+fi
+(Lưu ý: Phần thụt đầu dòng bên trong các target của Makefile phải dùng phím Tab).
+Thực hiện Commit & Push (Nhớ kiểm tra mốc 30 phút)
+Kiểm tra thời gian commit trước đó (git log -n 1 --format="%ai"). Khi đã cách tối thiểu 30 phút so với commit vừa rồi, chạy lệnh:
+git add Makefile src/
+git commit -m "chore(init): add initial server/client entrypoints and guard empty build targets"
+git push
+Sau khi push, tab Actions trên GitHub sẽ chuyển sang dấu tích xanh hoàn toàn.
+User prompt: 2 lỗi này liên quan gì đến test à
+Response: Đúng rồi, cả hai ảnh đều là cùng một lỗi ở bước 4. Chạy Unit Test và Xuất báo cáo Coverage (make coverage).
+Nguyên nhân chính xác là do:
+1. Trong Makefile, phần test: đã kiểm tra nếu chưa có file .c trong tests/ thì chỉ in "Chưa có file test nào trong thư mục tests/".
+2. Tuy nhiên, phần coverage: test bên dưới vẫn chạy tiếp lệnh gcov -o bin $(CORE_SRCS). Vì bạn mới chỉ có file src/server/main.c (mà CORE_SRCS đã lọc bỏ main.c để tránh trùng hàm main khi test),
+nên biến $(CORE_SRCS) bị rỗng. Khi chạy gcov -o bin mà không có file nguồn nào phía sau, gcov báo lỗi thiếu tham số và dừng workflow.
+Cách sửa dứt điểm trong Makefile
+Bạn mở Makefile và cập nhật lại target coverage: để chỉ chạy gcov và lcov khi đã có file test trong thư mục tests/:
+# Xuất báo cáo độ phủ mã nguồn (Coverage > 90%) bằng gcov và lcov
+coverage: test
+@if [ -z "$(wildcard $(TEST_DIR)/*.c)" ] || [ -z "$(CORE_SRCS)" ]; then \
+echo "Bỏ qua coverage vì chưa có file test hoặc file module lõi."; \
+else \
+mkdir -p $(COV_DIR); \
+gcov -o $(BIN_DIR) $(CORE_SRCS); \
+mv -f *.gcov $(COV_DIR)/ 2>/dev/null || true; \
+if command -v lcov >/dev/null 2>&1; then \
+lcov --capture --directory $(BIN_DIR) --output-file $(COV_DIR)/coverage.info; \
+lcov --remove $(COV_DIR)/coverage.info '/usr/*' '*/tests/*' --output-file $(COV_DIR)/coverage.info; \
+lcov --list $(COV_DIR)/coverage.info; \
+genhtml $(COV_DIR)/coverage.info --output-directory $(COV_DIR)/html; \
+echo "Báo cáo HTML đã được xuất tại: $(COV_DIR)/html/index.html"; \
+else \
+echo "Đã chạy gcov xong. Cài thêm 'sudo apt install lcov' để xem báo cáo HTML trực quan."; \
+fi; \
+fi
+\n--- PAGE 18 ---\n(Lưu ý: Dòng @if ... phải thụt vào bằng đúng 1 phím Tab).
+Sau khi lưu Makefile và push lên (nhớ đảm bảo đã cách commit trước đó tối thiểu 30 phút), bước 4 sẽ vượt qua mượt mà và toàn bộ pipeline CI sẽ chuyển sang tích xanh. Khi nào bạn thêm file module (như
+stream_buffer.c) và file test (như test_stream.c), make coverage sẽ tự động kích hoạt và đo phần trăm bao phủ mã nguồn.
+User prompt: Sang tới tuần này thì tôi nên thực hiện phần nào cho bài tập lớn đây, và commit những cái nào lên?
+Response: Hôm nay đã là cuối tuần đầu tiên (Thứ 7, 21/11), bước sang Tuần 2 (22/11 – 29/11), trọng tâm của nhóm là chuyển từ phần khung sườn sang xây dựng các module cốt lõi đầu tiên ăn điểm trực tiếp:
+Xử lý truyền dòng (1đ), Cơ chế I/O Socket select() (2đ), Quản lý Tài khoản & Phiên (4đ), Ghi Log (1đ) và Quản lý Phòng đấu giá (4đ) — tổng cộng 12/20 điểm của đồ án.
+Để đảm bảo đúng quy tắc tối thiểu 5 commit/tuần/người, mỗi commit cách nhau ít nhất 30 phút, dưới đây là kế hoạch triển khai chi tiết và danh sách commit cụ thể cho cả 2 thành viên trong tuần này.
+1. Kế hoạch & Chuỗi 6 Commit cho Bạn (Thành viên A — Core Mạng, Tài khoản, Phiên & Log)
+Tuần này bạn sẽ hoàn thiện toàn bộ tầng giao tiếp TCP, hệ thống lưu/đăng nhập tài khoản và ghi log hoạt động. Hãy chia nhỏ thành 6 commit sau (mỗi commit cách nhau tối thiểu 35–40 phút):
+Commit 1: Định nghĩa Giao thức Ứng dụng (include/protocol.h)
+Nội dung: Khai báo đầy đủ mã lệnh (REGISTER, LOGIN, LOGOUT, CREATE_ROOM, LIST_ROOMS, JOIN_ROOM, LEAVE_ROOM, ADD_ITEM, DEL_ITEM, BID, BUY_NOW), mã phản hồi (OK, ERR), ký tự phân tách \r\n
+và struct ClientSession.
+Message: feat(protocol): define application commands, error codes, and ClientSession struct
+Commit 2: Cài đặt Bộ đệm Xử lý Truyền dòng (include/stream_buffer.h, src/server/stream_buffer.c)
+Nội dung: Viết stream_push() và stream_pop_line() để nhận dữ liệu byte-stream từ recv(), ghép vào buffer riêng của từng client và tách đúng từng câu lệnh kết thúc bằng \r\n (chống dính gói và
+phân mảnh gói TCP — 1 điểm).
+Message: feat(network): implement CRLF stream framing buffer for TCP sticky/fragmented packets
+Commit 3: Viết Unit Test cho Xử lý Truyền dòng (tests/test_stream.c + thư viện Unity)
+Nội dung: Tích hợp 2 file unity.c, unity.h vào tests/unity/. Viết test giả lập 2 lệnh dính nhau trong 1 gói, 1 lệnh bị xé làm 3 mảnh và tràn bộ đệm. Chạy make coverage để kiểm tra.
+Message: test(network): add unit tests for stream framing buffer using Unity
+Commit 4: Hệ thống Ghi Log Hoạt động (include/logger.h, src/server/logger.c)
+Nội dung: Viết hàm log_activity(ip, username, action, status) ghi tự động ra file logs/server.log kèm dấu thời gian thực [YYYY-MM-DD HH:MM:SS] (1 điểm).
+Message: feat(logger): implement timestamped file logger for server activities
+Commit 5: Cài đặt Server select() hoàn chỉnh (src/server/main.c)
+Nội dung: Dựng vòng lặp select() với timeout = 1s, quản lý danh sách ClientSession, kết nối stream_buffer và logger, xử lý client ngắt kết nối đột ngột (recv() == 0).
+Message: feat(server): implement select() I/O multiplexing loop with session management
+Commit 6: Quản lý Tài khoản & Phiên đăng nhập (include/auth.h, src/server/auth.c)
+Nội dung: Cài đặt REGISTER (lưu file data/users.txt, kiểm tra trùng username), LOGIN (kiểm tra mật khẩu, chặn đăng nhập trùng lặp trên 2 thiết bị cùng lúc), LOGOUT (4 điểm).
+Message: feat(auth): implement user registration, login validation, and active session tracking
+\n--- PAGE 19 ---\n2. Kế hoạch & Chuỗi 5 Commit cho Bạn cùng nhóm (Thành viên B — Parser, Phòng Đấu giá & Client)
+Để thành viên B cũng đủ tối thiểu 5 commit và ghép nối khớp với phần của bạn vào cuối tuần:
+Commit 1: Bộ phân tích chuỗi lệnh (include/parser.h, src/server/protocol.c)
+Nội dung: Viết hàm tách chuỗi COMMAND|param1|param2 thành struct Request và hàm đóng gói chuỗi phản hồi OK|... / ERR|....
+Message: feat(protocol): implement request string parser and response formatter
+Commit 2: Unit Test cho Bộ phân tích chuỗi (tests/test_parser.c)
+Nội dung: Test các trường hợp lệnh hợp lệ, lệnh rỗng, thiếu tham số, dư ký tự đặc biệt.
+Message: test(protocol): add unit tests for command parser and malformed inputs
+Commit 3: Dựng Client CLI C dùng select() (src/client_cli/client.c)
+Nội dung: Kết nối TCP tới Server, dùng select() theo dõi song song STDIN_FILENO (gõ lệnh từ bàn phím) và server_fd (nhận phản hồi/thông báo tức thì từ Server mà không bị nghẽn).
+Message: feat(client): build CLI client using select() for non-blocking stdin and socket I/O
+Commit 4: Cấu trúc & Nghiệp vụ Quản lý Phòng (include/room.h, src/server/room.c)
+Nội dung: Cài đặt CREATE_ROOM (1đ), LIST_ROOMS (1đ), JOIN_ROOM (2đ), LEAVE_ROOM và ràng buộc mỗi người chỉ được ở tối đa 1 phòng tại 1 thời điểm + kiểm soát quyền chủ phòng (1đ).
+Message: feat(room): implement room creation, listing, joining, and single-room access control
+Commit 5: Unit Test cho Auth & Room (tests/test_auth.c, tests/test_room.c)
+Nội dung: Viết unit test bao phủ các hàm đăng ký, đăng nhập, tạo phòng, vào phòng trùng lặp để duy trì coverage > 90%.
+Message: test(core): add unit tests for authentication and room management
+3. Quy trình làm việc cuối Tuần 2 (Chủ nhật 29/11)
+1. Tích hợp & Merge: Cả hai tạo Pull Request từ nhánh tính năng (feat/...) vào nhánh dev, review chéo code cho nhau rồi merge dev vào main.
+2. Kiểm tra GitHub Actions: Đảm bảo tab Actions xanh toàn bộ, báo cáo lcov hiển thị độ phủ mã nguồn trên các file lõi đạt > 90%.
+3. Test chạy thực tế: Mở 1 terminal chạy ./bin/server 8080, 2 terminal chạy ./bin/client 127.0.0.1 8080 để thử nghiệm trọn vẹn luồng: Đăng ký 
+ Đăng nhập 
+ Tạo phòng 
+ Liệt kê phòng 
+Tham gia phòng 
+ Kiểm tra file logs/server.log.
+→
+→
+→
+→
+→
