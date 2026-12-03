@@ -2,6 +2,7 @@
 #include "stream_buffer.h"
 #include "logger.h"
 #include "auth.h"
+#include "protocol_parser.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -163,6 +164,25 @@ static void dispatch_command(int index, const char *line) {
     char response[MAX_LINE_LENGTH];
 
     if (line[0] == '\0') {
+        return;
+    }
+
+    /* Validate command name and field count without modifying the original line. */
+    char parse_line[MAX_LINE_LENGTH];
+    strncpy(parse_line, line, sizeof(parse_line) - 1);
+    parse_line[sizeof(parse_line) - 1] = '\0';
+    ProtocolMessage parsed;
+    ProtocolParseStatus parse_status = protocol_parse(parse_line, &parsed);
+    if (parse_status == PROTOCOL_PARSE_BAD_REQUEST) {
+        snprintf(response, sizeof(response), "%s|%d|Malformed command%s",
+                 RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
+        return;
+    }
+    if (parse_status == PROTOCOL_PARSE_UNKNOWN_COMMAND) {
+        snprintf(response, sizeof(response), "%s|%d|Unknown command%s",
+                 RESP_ERR, ERR_UNKNOWN_COMMAND, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
         return;
     }
 
