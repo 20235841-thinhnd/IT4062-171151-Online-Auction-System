@@ -3,6 +3,7 @@
 #include "logger.h"
 #include "auth.h"
 #include "protocol_parser.h"
+#include "room.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,7 @@ static void handle_signal(int sig) {
  * Khởi tạo mảng quản lý ClientSession về trạng thái rỗng ban đầu
  */
 static void init_sessions(void) {
+    room_manager_init();
     for (int i = 0; i < MAX_CLIENTS; i++) {
         g_sessions[i].socket_fd = -1;
         g_sessions[i].ip_addr[0] = '\0';
@@ -286,6 +288,37 @@ static void dispatch_command(int index, const char *line) {
             log_activity(session->ip_addr, user, "LOGIN", "ERR_INVALID_CREDENTIALS");
             snprintf(response, sizeof(response), "%s|%d|Invalid username or password%s",
                      RESP_ERR, ERR_INVALID_CREDENTIALS, PROTOCOL_DELIMITER);
+        }
+        send_raw(session->socket_fd, response);
+        return;
+    }
+
+    // Tạo phòng đấu giá (chỉ tài khoản đã đăng nhập mới được tạo)
+    if (strcmp(line, CMD_CREATE_ROOM) == 0 || strncmp(line, "CREATE_ROOM|", 12) == 0) {
+        if (!session->is_authenticated) {
+            snprintf(response, sizeof(response), "%s|%d|Login required%s",
+                     RESP_ERR, ERR_UNAUTHORIZED, PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+            return;
+        }
+
+        int room_id = 0;
+        StatusCode status = room_create(session->username, parsed.args[0], &room_id);
+        if (status == STATUS_CREATED) {
+            log_activity(session->ip_addr, session->username, "CREATE_ROOM", "SUCCESS");
+            snprintf(response, sizeof(response), "%s|%d|%d|%s%s",
+                     RESP_OK, STATUS_CREATED, room_id, parsed.args[0], PROTOCOL_DELIMITER);
+        } else if (status == ERR_ROOM_ALREADY_EXISTS) {
+            log_activity(session->ip_addr, session->username, "CREATE_ROOM", "ERR_DUPLICATE_NAME");
+            snprintf(response, sizeof(response), "%s|%d|Room name already exists%s",
+                     RESP_ERR, status, PROTOCOL_DELIMITER);
+        } else if (status == ERR_ROOM_LIMIT) {
+            log_activity(session->ip_addr, session->username, "CREATE_ROOM", "ERR_ROOM_LIMIT");
+            snprintf(response, sizeof(response), "%s|%d|Room limit reached%s",
+                     RESP_ERR, status, PROTOCOL_DELIMITER);
+        } else {
+            snprintf(response, sizeof(response), "%s|%d|Invalid room name%s",
+                     RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
         }
         send_raw(session->socket_fd, response);
         return;

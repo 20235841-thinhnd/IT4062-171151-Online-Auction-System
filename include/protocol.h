@@ -104,10 +104,12 @@ typedef enum {
     ERR_BID_SELF_LEADING        = 4093, // Bạn đang là người giữ giá cao nhất
     ERR_OWNER_CANNOT_BID        = 4094, // Chủ phòng không được tự đấu giá vật phẩm của mình
     ERR_INVALID_PRICE           = 4095, // Giá khởi điểm / giá mua ngay không hợp lệ
+    ERR_ROOM_ALREADY_EXISTS     = 4096, // Tên phòng đã được sử dụng
 
     // Lỗi hệ thống (500x)
     ERR_SERVER_FULL             = 5000, // Đạt giới hạn MAX_CLIENTS
-    ERR_INTERNAL_ERROR          = 5001  // Lỗi xử lý nội bộ server
+    ERR_INTERNAL_ERROR          = 5001, // Lỗi xử lý nội bộ server
+    ERR_ROOM_LIMIT              = 5002  // Đã đạt giới hạn số phòng
 } StatusCode;
 
 /* =========================================================================
