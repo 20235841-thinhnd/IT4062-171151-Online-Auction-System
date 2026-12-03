@@ -2,6 +2,7 @@
 #include "stream_buffer.h"
 #include "logger.h"
 #include "auth.h"
+#include "parser.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -166,8 +167,23 @@ static void dispatch_command(int index, const char *line) {
         return;
     }
 
+    /* Validate command shape and argument types before dispatching handlers. */
+    char parse_line[MAX_LINE_LENGTH];
+    snprintf(parse_line, sizeof(parse_line), "%s", line);
+    Request request;
+    char parse_error[128];
+    ParserStatus parse_status = request_parse(parse_line, &request,
+                                              parse_error, sizeof(parse_error));
+    if (parse_status == PARSER_BAD_REQUEST) {
+        if (protocol_format_response(response, sizeof(response), false,
+                                     ERR_BAD_REQUEST, parse_error) >= 0) {
+            send_raw(session->socket_fd, response);
+        }
+        return;
+    }
+
     // 1. Lệnh PING
-    if (strcmp(line, CMD_PING) == 0) {
+    if (request.command == REQUEST_PING) {
         snprintf(response, sizeof(response), "%s|%d|PONG%s",
                  RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
         send_raw(session->socket_fd, response);
@@ -175,7 +191,7 @@ static void dispatch_command(int index, const char *line) {
     }
 
     // 2. Lệnh QUIT
-    if (strcmp(line, "QUIT") == 0) {
+    if (request.command == REQUEST_QUIT) {
         snprintf(response, sizeof(response), "%s|%d|Goodbye%s",
                  RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
         send_raw(session->socket_fd, response);
@@ -184,7 +200,7 @@ static void dispatch_command(int index, const char *line) {
     }
 
     // 3. Lệnh REGISTER|username|password
-    if (strncmp(line, "REGISTER|", 9) == 0) {
+    if (request.command == REQUEST_REGISTER) {
         const char *p1 = line + 9;
         const char *sep = strchr(p1, FIELD_SEPARATOR_CHAR);
         if (sep == NULL || strchr(sep + 1, FIELD_SEPARATOR_CHAR) != NULL) {
@@ -228,7 +244,7 @@ static void dispatch_command(int index, const char *line) {
     }
 
     // 4. Lệnh LOGIN|username|password
-    if (strncmp(line, "LOGIN|", 6) == 0) {
+    if (request.command == REQUEST_LOGIN) {
         const char *p1 = line + 6;
         const char *sep = strchr(p1, FIELD_SEPARATOR_CHAR);
         if (sep == NULL || strchr(sep + 1, FIELD_SEPARATOR_CHAR) != NULL) {
@@ -272,7 +288,7 @@ static void dispatch_command(int index, const char *line) {
     }
 
     // 5. Lệnh LOGOUT
-    if (strcmp(line, CMD_LOGOUT) == 0) {
+    if (request.command == REQUEST_LOGOUT) {
         char prev_user[MAX_USERNAME_LEN];
         strncpy(prev_user, session->username, sizeof(prev_user));
 
@@ -296,7 +312,7 @@ static void dispatch_command(int index, const char *line) {
                  line,
                  "ERR_UNKNOWN_COMMAND");
 
-    snprintf(response, sizeof(response), "%s|%d|Unknown command: %s%s",
+    snprintf(response, sizeof(response), "%s|%d|Command not implemented: %s%s",
              RESP_ERR, ERR_UNKNOWN_COMMAND, line, PROTOCOL_DELIMITER);
     send_raw(session->socket_fd, response);
 }

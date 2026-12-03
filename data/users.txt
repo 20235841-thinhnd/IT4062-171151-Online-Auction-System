@@ -1,1 +1,2 @@
 alice|secret
+bob|secret
