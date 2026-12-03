@@ -3,10 +3,7 @@
 #include "logger.h"
 #include "auth.h"
 #include "protocol_parser.h"
-<<<<<<< HEAD
 #include "room.h"
-=======
->>>>>>> origin/main
 
 #include <stdio.h>
 #include <stdlib.h>
