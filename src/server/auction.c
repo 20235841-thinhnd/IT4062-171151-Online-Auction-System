@@ -20,7 +20,6 @@ StatusCode auction_register_room(int room_id, const char *room_name, const char 
         return ERR_BAD_REQUEST;
     }
 
-    // Kiểm tra trùng room_id
     if (auction_get_room(room_id) != NULL) {
         return ERR_BAD_REQUEST;
     }
@@ -64,6 +63,19 @@ AuctionRoom *auction_get_room(int room_id) {
     return NULL;
 }
 
+AuctionItem *auction_get_active_item(AuctionRoom *room) {
+    if (room == NULL) {
+        return NULL;
+    }
+
+    for (int i = 0; i < room->item_count; i++) {
+        if (room->items[i].status == ITEM_ACTIVE) {
+            return &room->items[i];
+        }
+    }
+    return NULL;
+}
+
 const char *auction_item_status_str(ItemStatus status) {
     switch (status) {
         case ITEM_PENDING:
@@ -102,6 +114,28 @@ static bool is_safe_protocol_text(const char *str, size_t max_len, bool allow_em
     return true;
 }
 
+/**
+ * Đưa vật phẩm ITEM_PENDING đầu tiên trong hàng đợi của phòng lên sàn (ITEM_ACTIVE)
+ * và khởi tạo bộ đếm thời gian đấu giá cho vật phẩm đó.
+ */
+static AuctionItem *promote_next_pending_item(AuctionRoom *room, time_t now) {
+    if (room == NULL) {
+        return NULL;
+    }
+
+    for (int i = 0; i < room->item_count; i++) {
+        if (room->items[i].status == ITEM_PENDING) {
+            AuctionItem *next = &room->items[i];
+            next->status = ITEM_ACTIVE;
+            next->last_bid_time = now;
+            next->warning_count = 0;
+            next->last_warning_time = 0;
+            return next;
+        }
+    }
+    return NULL;
+}
+
 StatusCode auction_add_item(const ClientSession *session,
                             int room_id,
                             const char *name,
@@ -122,18 +156,15 @@ StatusCode auction_add_item(const ClientSession *session,
         return ERR_NOT_IN_ROOM;
     }
 
-    // Chỉ chủ phòng mới có quyền đăng vật phẩm lên sàn
     if (strcmp(room->owner, session->username) != 0) {
         return ERR_FORBIDDEN;
     }
 
-    // Kiểm tra tính hợp lệ của tên và mô tả vật phẩm
     if (!is_safe_protocol_text(name, MAX_ITEM_NAME_LEN, false) ||
         !is_safe_protocol_text(description, MAX_ITEM_DESC_LEN, true)) {
         return ERR_BAD_REQUEST;
     }
 
-    // Kiểm tra quy tắc giá: giá khởi điểm > 0 và giá mua ngay > giá khởi điểm
     if (start_price <= 0 || buy_now_price <= start_price) {
         return ERR_INVALID_PRICE;
     }
@@ -142,7 +173,6 @@ StatusCode auction_add_item(const ClientSession *session,
         return ERR_INTERNAL_ERROR;
     }
 
-    // Khởi tạo vật phẩm mới ở cuối hàng đợi với trạng thái ITEM_PENDING
     AuctionItem *item = &room->items[room->item_count];
     memset(item, 0, sizeof(AuctionItem));
 
@@ -189,7 +219,6 @@ StatusCode auction_del_item(const ClientSession *session, int room_id, int item_
         return ERR_NOT_IN_ROOM;
     }
 
-    // Chỉ chủ phòng mới có quyền xóa vật phẩm
     if (strcmp(room->owner, session->username) != 0) {
         return ERR_FORBIDDEN;
     }
@@ -206,12 +235,10 @@ StatusCode auction_del_item(const ClientSession *session, int room_id, int item_
         return ERR_ITEM_NOT_FOUND;
     }
 
-    // Chỉ cho phép xóa khi vật phẩm chưa lên sàn (ITEM_PENDING)
     if (room->items[target_idx].status != ITEM_PENDING) {
         return ERR_ITEM_ALREADY_ACTIVE;
     }
 
-    // Dồn các vật phẩm phía sau lên để giữ nguyên thứ tự hàng đợi
     int remaining = room->item_count - target_idx - 1;
     if (remaining > 0) {
         memmove(&room->items[target_idx],
@@ -273,6 +300,158 @@ StatusCode auction_list_items(const ClientSession *session,
             return ERR_INTERNAL_ERROR;
         }
         offset += (size_t)written;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+StatusCode auction_start(const ClientSession *session,
+                         int room_id,
+                         AuctionItem *out_started_item) {
+    if (session == NULL || !session->is_authenticated) {
+        return ERR_UNAUTHORIZED;
+    }
+
+    AuctionRoom *room = auction_get_room(room_id);
+    if (room == NULL) {
+        return ERR_ROOM_NOT_FOUND;
+    }
+
+    if (session->current_room_id != room_id) {
+        return ERR_NOT_IN_ROOM;
+    }
+
+    if (strcmp(room->owner, session->username) != 0) {
+        return ERR_FORBIDDEN;
+    }
+
+    // Nếu phòng đang có vật phẩm đấu giá thì không thể bắt đầu vật phẩm khác
+    if (auction_get_active_item(room) != NULL) {
+        return ERR_ITEM_ALREADY_ACTIVE;
+    }
+
+    AuctionItem *started = promote_next_pending_item(room, time(NULL));
+    if (started == NULL) {
+        return ERR_NO_ACTIVE_ITEM;
+    }
+
+    if (out_started_item != NULL) {
+        *out_started_item = *started;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+StatusCode auction_bid(const ClientSession *session,
+                       int room_id,
+                       int item_id,
+                       long amount,
+                       AuctionItem *out_updated_item) {
+    if (session == NULL || !session->is_authenticated) {
+        return ERR_UNAUTHORIZED;
+    }
+
+    AuctionRoom *room = auction_get_room(room_id);
+    if (room == NULL) {
+        return ERR_ROOM_NOT_FOUND;
+    }
+
+    if (session->current_room_id != room_id) {
+        return ERR_NOT_IN_ROOM;
+    }
+
+    // Chủ phòng không được phép tự đấu giá vật phẩm của mình
+    if (strcmp(room->owner, session->username) == 0) {
+        return ERR_OWNER_CANNOT_BID;
+    }
+
+    AuctionItem *active = auction_get_active_item(room);
+    if (active == NULL) {
+        return ERR_NO_ACTIVE_ITEM;
+    }
+
+    if (active->item_id != item_id) {
+        return ERR_ITEM_NOT_FOUND;
+    }
+
+    // Chặn người đang giữ giá cao nhất tự nâng giá của chính mình
+    if (active->highest_bidder[0] != '\0' &&
+        strcmp(active->highest_bidder, session->username) == 0) {
+        return ERR_BID_SELF_LEADING;
+    }
+
+    // Mức giá mới phải lớn hơn giá hiện tại tối thiểu 10.000đ
+    if (amount < active->current_price + MIN_BID_INCREMENT) {
+        return ERR_BID_TOO_LOW;
+    }
+
+    // Cập nhật giá mới, người dẫn đầu và reset đồng hồ đếm ngược
+    active->current_price = amount;
+    strncpy(active->highest_bidder, session->username, sizeof(active->highest_bidder) - 1);
+    active->highest_bidder[sizeof(active->highest_bidder) - 1] = '\0';
+    active->last_bid_time = time(NULL);
+    active->warning_count = 0;
+    active->last_warning_time = 0;
+
+    if (out_updated_item != NULL) {
+        *out_updated_item = *active;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+StatusCode auction_buy_now(const ClientSession *session,
+                           int room_id,
+                           int item_id,
+                           AuctionItem *out_sold_item,
+                           AuctionItem *out_next_item,
+                           bool *out_has_next) {
+    if (session == NULL || !session->is_authenticated) {
+        return ERR_UNAUTHORIZED;
+    }
+
+    AuctionRoom *room = auction_get_room(room_id);
+    if (room == NULL) {
+        return ERR_ROOM_NOT_FOUND;
+    }
+
+    if (session->current_room_id != room_id) {
+        return ERR_NOT_IN_ROOM;
+    }
+
+    // Chủ phòng không được tự mua ngay vật phẩm của mình
+    if (strcmp(room->owner, session->username) == 0) {
+        return ERR_OWNER_CANNOT_BID;
+    }
+
+    AuctionItem *active = auction_get_active_item(room);
+    if (active == NULL) {
+        return ERR_NO_ACTIVE_ITEM;
+    }
+
+    if (active->item_id != item_id) {
+        return ERR_ITEM_NOT_FOUND;
+    }
+
+    // Chốt đơn ngay lập tức theo giá buy_now_price
+    active->current_price = active->buy_now_price;
+    strncpy(active->highest_bidder, session->username, sizeof(active->highest_bidder) - 1);
+    active->highest_bidder[sizeof(active->highest_bidder) - 1] = '\0';
+    active->status = ITEM_SOLD;
+    active->warning_count = 0;
+    active->last_warning_time = 0;
+
+    if (out_sold_item != NULL) {
+        *out_sold_item = *active;
+    }
+
+    // Tự động đẩy vật phẩm PENDING kế tiếp lên sàn
+    AuctionItem *next = promote_next_pending_item(room, time(NULL));
+    if (out_has_next != NULL) {
+        *out_has_next = (next != NULL);
+    }
+    if (out_next_item != NULL && next != NULL) {
+        *out_next_item = *next;
     }
 
     return STATUS_SUCCESS;
