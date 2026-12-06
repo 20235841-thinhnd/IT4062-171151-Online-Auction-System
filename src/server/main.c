@@ -2,13 +2,13 @@
 #include "stream_buffer.h"
 #include "logger.h"
 #include "auth.h"
-#include "protocol_parser.h"
-#include "room.h"
+#include "auction.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <limits.h>
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
@@ -24,6 +24,9 @@ static volatile sig_atomic_t g_running = 1;
 /* Mảng quản lý toàn bộ phiên kết nối của các Client */
 static ClientSession g_sessions[MAX_CLIENTS];
 
+/* Bộ đếm cấp phát room_id tự động */
+static int g_next_room_id = 1;
+
 static void handle_signal(int sig) {
     (void)sig;
     g_running = 0;
@@ -33,7 +36,6 @@ static void handle_signal(int sig) {
  * Khởi tạo mảng quản lý ClientSession về trạng thái rỗng ban đầu
  */
 static void init_sessions(void) {
-    room_manager_init();
     for (int i = 0; i < MAX_CLIENTS; i++) {
         g_sessions[i].socket_fd = -1;
         g_sessions[i].ip_addr[0] = '\0';
@@ -48,7 +50,7 @@ static void init_sessions(void) {
 }
 
 /**
- * Gửi chuỗi phản hồi hoàn chỉnh (đã kèm \r\n) xuống socket client
+ * Gửi chuỗi phản hồi hoàn chỉnh (đã kèm \r\n) xuống một socket client
  */
 static void send_raw(int socket_fd, const char *msg) {
     if (socket_fd < 0 || msg == NULL) {
@@ -66,7 +68,94 @@ static void send_raw(int socket_fd, const char *msg) {
 }
 
 /**
- * Ngắt kết nối, ghi log và giải phóng slot phiên làm việc của client
+ * Gửi thông báo đẩy (NOTIFY|...) tới tất cả thành viên đang ở trong phòng `room_id`.
+ * @param exclude_index Truyền chỉ số slot client cần bỏ qua (hoặc -1 để gửi cho tất cả).
+ */
+static void broadcast_to_room(int room_id, const char *msg, int exclude_index) {
+    if (room_id <= 0 || msg == NULL) {
+        return;
+    }
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (i == exclude_index) {
+            continue;
+        }
+        if (g_sessions[i].socket_fd >= 0 &&
+            g_sessions[i].is_authenticated &&
+            g_sessions[i].current_room_id == room_id) {
+            send_raw(g_sessions[i].socket_fd, msg);
+        }
+    }
+}
+
+/**
+ * Gửi phản hồi lỗi chuẩn hóa ERR|code|message\r\n cho một client
+ */
+static void send_error(int socket_fd, StatusCode code, const char *message) {
+    char response[MAX_LINE_LENGTH];
+    snprintf(response, sizeof(response), "%s|%d|%s%s",
+             RESP_ERR, code, message, PROTOCOL_DELIMITER);
+    send_raw(socket_fd, response);
+}
+
+/**
+ * Tách chuỗi lệnh theo ký tự '|' thành mảng con trỏ fields[]
+ */
+static int split_fields(char *str, char *fields[], int max_fields) {
+    if (str == NULL || fields == NULL || max_fields <= 0) {
+        return 0;
+    }
+
+    int count = 0;
+    char *cursor = str;
+    while (count < max_fields) {
+        fields[count++] = cursor;
+        char *sep = strchr(cursor, FIELD_SEPARATOR_CHAR);
+        if (sep == NULL) {
+            break;
+        }
+        *sep = '\0';
+        cursor = sep + 1;
+    }
+    return count;
+}
+
+/**
+ * Chuyển đổi chuỗi sang số nguyên int an toàn
+ */
+static bool parse_int(const char *str, int *out_val) {
+    if (str == NULL || str[0] == '\0' || out_val == NULL) {
+        return false;
+    }
+    char *endptr = NULL;
+    errno = 0;
+    long val = strtol(str, &endptr, 10);
+    if (errno != 0 || *endptr != '\0' || val < INT_MIN || val > INT_MAX) {
+        return false;
+    }
+    *out_val = (int)val;
+    return true;
+}
+
+/**
+ * Chuyển đổi chuỗi sang số nguyên dài long an toàn
+ */
+static bool parse_long(const char *str, long *out_val) {
+    if (str == NULL || str[0] == '\0' || out_val == NULL) {
+        return false;
+    }
+    char *endptr = NULL;
+    errno = 0;
+    long val = strtol(str, &endptr, 10);
+    if (errno != 0 || *endptr != '\0') {
+        return false;
+    }
+    *out_val = val;
+    return true;
+}
+
+/**
+ * Ngắt kết nối, thông báo rời phòng (nếu đang trong phòng), ghi log và giải phóng slot
  */
 static void disconnect_client(int index, const char *reason) {
     if (index < 0 || index >= MAX_CLIENTS || g_sessions[index].socket_fd < 0) {
@@ -74,6 +163,17 @@ static void disconnect_client(int index, const char *reason) {
     }
 
     ClientSession *session = &g_sessions[index];
+
+    if (session->is_authenticated && session->current_room_id > 0) {
+        int old_room = session->current_room_id;
+        session->current_room_id = -1;
+
+        char notify_msg[256];
+        snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%s%s",
+                 RESP_NOTIFY, EVENT_USER_LEFT, session->username, PROTOCOL_DELIMITER);
+        broadcast_to_room(old_room, notify_msg, index);
+    }
+
     printf("[Server] Client %s:%d (fd=%d, user=%s) disconnected: %s\n",
            session->ip_addr,
            session->port,
@@ -115,7 +215,6 @@ static void accept_new_client(int listener_fd) {
     inet_ntop(AF_INET, &client_addr.sin_addr, ip_str, sizeof(ip_str));
     int client_port = ntohs(client_addr.sin_port);
 
-    // Tìm slot trống trong mảng g_sessions
     int free_idx = -1;
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (g_sessions[i].socket_fd == -1) {
@@ -124,18 +223,13 @@ static void accept_new_client(int listener_fd) {
         }
     }
 
-    // Nếu đạt giới hạn MAX_CLIENTS -> Từ chối kết nối lịch sự
     if (free_idx == -1) {
-        char err_msg[128];
-        snprintf(err_msg, sizeof(err_msg), "%s|%d|Server is full%s",
-                 RESP_ERR, ERR_SERVER_FULL, PROTOCOL_DELIMITER);
-        send_raw(new_fd, err_msg);
+        send_error(new_fd, ERR_SERVER_FULL, "Server is full");
         log_activity(ip_str, "GUEST", "CONNECT", "ERR_SERVER_FULL");
         close(new_fd);
         return;
     }
 
-    // Khởi tạo phiên mới
     ClientSession *session = &g_sessions[free_idx];
     session->socket_fd = new_fd;
     strncpy(session->ip_addr, ip_str, sizeof(session->ip_addr) - 1);
@@ -164,40 +258,35 @@ static void accept_new_client(int listener_fd) {
 static void dispatch_command(int index, const char *line) {
     ClientSession *session = &g_sessions[index];
     char response[MAX_LINE_LENGTH];
+    char notify_msg[MAX_LINE_LENGTH];
 
     if (line[0] == '\0') {
         return;
     }
 
-    /* Validate command name and field count without modifying the original line. */
-    char parse_line[MAX_LINE_LENGTH];
-    strncpy(parse_line, line, sizeof(parse_line) - 1);
-    parse_line[sizeof(parse_line) - 1] = '\0';
-    ProtocolMessage parsed;
-    ProtocolParseStatus parse_status = protocol_parse(parse_line, &parsed);
-    if (parse_status == PROTOCOL_PARSE_BAD_REQUEST) {
-        snprintf(response, sizeof(response), "%s|%d|Malformed command%s",
-                 RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
-        send_raw(session->socket_fd, response);
-        return;
-    }
-    if (parse_status == PROTOCOL_PARSE_UNKNOWN_COMMAND) {
-        snprintf(response, sizeof(response), "%s|%d|Unknown command%s",
-                 RESP_ERR, ERR_UNKNOWN_COMMAND, PROTOCOL_DELIMITER);
-        send_raw(session->socket_fd, response);
+    char line_copy[MAX_LINE_LENGTH];
+    strncpy(line_copy, line, sizeof(line_copy) - 1);
+    line_copy[sizeof(line_copy) - 1] = '\0';
+
+    char *fields[MAX_ARGS] = {0};
+    int argc = split_fields(line_copy, fields, MAX_ARGS);
+    if (argc <= 0) {
         return;
     }
 
-    // 1. Lệnh PING
-    if (strcmp(line, CMD_PING) == 0) {
+    const char *cmd = fields[0];
+
+    /* ---------------------------------------------------------------------
+     * 1. TIỆN ÍCH KẾT NỐI: PING / QUIT
+     * --------------------------------------------------------------------- */
+    if (strcmp(cmd, CMD_PING) == 0) {
         snprintf(response, sizeof(response), "%s|%d|PONG%s",
                  RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
         send_raw(session->socket_fd, response);
         return;
     }
 
-    // 2. Lệnh QUIT
-    if (strcmp(line, "QUIT") == 0) {
+    if (strcmp(cmd, "QUIT") == 0) {
         snprintf(response, sizeof(response), "%s|%d|Goodbye%s",
                  RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
         send_raw(session->socket_fd, response);
@@ -205,152 +294,407 @@ static void dispatch_command(int index, const char *line) {
         return;
     }
 
-    // 3. Lệnh REGISTER|username|password
-    if (strncmp(line, "REGISTER|", 9) == 0) {
-        const char *p1 = line + 9;
-        const char *sep = strchr(p1, FIELD_SEPARATOR_CHAR);
-        if (sep == NULL || strchr(sep + 1, FIELD_SEPARATOR_CHAR) != NULL) {
-            snprintf(response, sizeof(response), "%s|%d|Usage: REGISTER|username|password%s",
-                     RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
-            send_raw(session->socket_fd, response);
+    /* ---------------------------------------------------------------------
+     * 2. QUẢN LÝ TÀI KHOẢN & PHIÊN: REGISTER / LOGIN / LOGOUT
+     * --------------------------------------------------------------------- */
+    if (strcmp(cmd, CMD_REGISTER) == 0) {
+        if (argc != 3 || strchr(fields[2], FIELD_SEPARATOR_CHAR) != NULL) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: REGISTER|username|password");
             return;
         }
 
-        char user[MAX_USERNAME_LEN] = {0};
-        char pass[MAX_PASSWORD_LEN] = {0};
-        size_t ulen = (size_t)(sep - p1);
-        size_t plen = strlen(sep + 1);
-
-        if (ulen == 0 || ulen >= sizeof(user) || plen == 0 || plen >= sizeof(pass)) {
-            snprintf(response, sizeof(response), "%s|%d|Invalid username or password length%s",
-                     RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
-            send_raw(session->socket_fd, response);
-            return;
-        }
-
-        memcpy(user, p1, ulen);
-        memcpy(pass, sep + 1, plen);
-
-        StatusCode st = auth_register(user, pass);
+        StatusCode st = auth_register(fields[1], fields[2]);
         if (st == STATUS_CREATED) {
-            log_activity(session->ip_addr, user, "REGISTER", "SUCCESS");
+            log_activity(session->ip_addr, fields[1], "REGISTER", "SUCCESS");
             snprintf(response, sizeof(response), "%s|%d|Registered user %s%s",
-                     RESP_OK, STATUS_CREATED, user, PROTOCOL_DELIMITER);
+                     RESP_OK, STATUS_CREATED, fields[1], PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
         } else if (st == ERR_USER_ALREADY_EXISTS) {
-            log_activity(session->ip_addr, user, "REGISTER", "ERR_USER_ALREADY_EXISTS");
-            snprintf(response, sizeof(response), "%s|%d|Username already exists%s",
-                     RESP_ERR, ERR_USER_ALREADY_EXISTS, PROTOCOL_DELIMITER);
+            log_activity(session->ip_addr, fields[1], "REGISTER", "ERR_USER_ALREADY_EXISTS");
+            send_error(session->socket_fd, st, "Username already exists");
         } else {
-            log_activity(session->ip_addr, user, "REGISTER", "ERR_BAD_REQUEST");
-            snprintf(response, sizeof(response), "%s|%d|Invalid registration data%s",
-                     RESP_ERR, st, PROTOCOL_DELIMITER);
+            log_activity(session->ip_addr, fields[1], "REGISTER", "ERR_BAD_REQUEST");
+            send_error(session->socket_fd, st, "Invalid registration data");
         }
-        send_raw(session->socket_fd, response);
         return;
     }
 
-    // 4. Lệnh LOGIN|username|password
-    if (strncmp(line, "LOGIN|", 6) == 0) {
-        const char *p1 = line + 6;
-        const char *sep = strchr(p1, FIELD_SEPARATOR_CHAR);
-        if (sep == NULL || strchr(sep + 1, FIELD_SEPARATOR_CHAR) != NULL) {
-            snprintf(response, sizeof(response), "%s|%d|Usage: LOGIN|username|password%s",
-                     RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
-            send_raw(session->socket_fd, response);
+    if (strcmp(cmd, CMD_LOGIN) == 0) {
+        if (argc != 3 || strchr(fields[2], FIELD_SEPARATOR_CHAR) != NULL) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: LOGIN|username|password");
             return;
         }
 
-        char user[MAX_USERNAME_LEN] = {0};
-        char pass[MAX_PASSWORD_LEN] = {0};
-        size_t ulen = (size_t)(sep - p1);
-        size_t plen = strlen(sep + 1);
-
-        if (ulen == 0 || ulen >= sizeof(user) || plen == 0 || plen >= sizeof(pass)) {
-            snprintf(response, sizeof(response), "%s|%d|Invalid credentials%s",
-                     RESP_ERR, ERR_INVALID_CREDENTIALS, PROTOCOL_DELIMITER);
-            send_raw(session->socket_fd, response);
-            return;
-        }
-
-        memcpy(user, p1, ulen);
-        memcpy(pass, sep + 1, plen);
-
-        StatusCode st = auth_login(session, g_sessions, MAX_CLIENTS, user, pass);
+        StatusCode st = auth_login(session, g_sessions, MAX_CLIENTS, fields[1], fields[2]);
         if (st == STATUS_SUCCESS) {
             log_activity(session->ip_addr, session->username, "LOGIN", "SUCCESS");
             snprintf(response, sizeof(response), "%s|%d|Welcome %s%s",
                      RESP_OK, STATUS_SUCCESS, session->username, PROTOCOL_DELIMITER);
-        } else if (st == ERR_ALREADY_LOGGED_IN) {
-            log_activity(session->ip_addr, user, "LOGIN", "ERR_ALREADY_LOGGED_IN");
-            snprintf(response, sizeof(response), "%s|%d|Account already logged in%s",
-                     RESP_ERR, ERR_ALREADY_LOGGED_IN, PROTOCOL_DELIMITER);
-        } else {
-            log_activity(session->ip_addr, user, "LOGIN", "ERR_INVALID_CREDENTIALS");
-            snprintf(response, sizeof(response), "%s|%d|Invalid username or password%s",
-                     RESP_ERR, ERR_INVALID_CREDENTIALS, PROTOCOL_DELIMITER);
-        }
-        send_raw(session->socket_fd, response);
-        return;
-    }
-
-    // Tạo phòng đấu giá (chỉ tài khoản đã đăng nhập mới được tạo)
-    if (strcmp(line, CMD_CREATE_ROOM) == 0 || strncmp(line, "CREATE_ROOM|", 12) == 0) {
-        if (!session->is_authenticated) {
-            snprintf(response, sizeof(response), "%s|%d|Login required%s",
-                     RESP_ERR, ERR_UNAUTHORIZED, PROTOCOL_DELIMITER);
             send_raw(session->socket_fd, response);
-            return;
-        }
-
-        int room_id = 0;
-        StatusCode status = room_create(session->username, parsed.args[0], &room_id);
-        if (status == STATUS_CREATED) {
-            log_activity(session->ip_addr, session->username, "CREATE_ROOM", "SUCCESS");
-            snprintf(response, sizeof(response), "%s|%d|%d|%s%s",
-                     RESP_OK, STATUS_CREATED, room_id, parsed.args[0], PROTOCOL_DELIMITER);
-        } else if (status == ERR_ROOM_ALREADY_EXISTS) {
-            log_activity(session->ip_addr, session->username, "CREATE_ROOM", "ERR_DUPLICATE_NAME");
-            snprintf(response, sizeof(response), "%s|%d|Room name already exists%s",
-                     RESP_ERR, status, PROTOCOL_DELIMITER);
-        } else if (status == ERR_ROOM_LIMIT) {
-            log_activity(session->ip_addr, session->username, "CREATE_ROOM", "ERR_ROOM_LIMIT");
-            snprintf(response, sizeof(response), "%s|%d|Room limit reached%s",
-                     RESP_ERR, status, PROTOCOL_DELIMITER);
+        } else if (st == ERR_ALREADY_LOGGED_IN) {
+            log_activity(session->ip_addr, fields[1], "LOGIN", "ERR_ALREADY_LOGGED_IN");
+            send_error(session->socket_fd, st, "Account already logged in");
         } else {
-            snprintf(response, sizeof(response), "%s|%d|Invalid room name%s",
-                     RESP_ERR, ERR_BAD_REQUEST, PROTOCOL_DELIMITER);
+            log_activity(session->ip_addr, fields[1], "LOGIN", "ERR_INVALID_CREDENTIALS");
+            send_error(session->socket_fd, st, "Invalid username or password");
         }
-        send_raw(session->socket_fd, response);
         return;
     }
 
-    // 5. Lệnh LOGOUT
-    if (strcmp(line, CMD_LOGOUT) == 0) {
+    if (strcmp(cmd, CMD_LOGOUT) == 0) {
         char prev_user[MAX_USERNAME_LEN];
         strncpy(prev_user, session->username, sizeof(prev_user));
+        int prev_room = session->current_room_id;
 
         StatusCode st = auth_logout(session);
         if (st == STATUS_SUCCESS) {
+            if (prev_room > 0) {
+                snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%s%s",
+                         RESP_NOTIFY, EVENT_USER_LEFT, prev_user, PROTOCOL_DELIMITER);
+                broadcast_to_room(prev_room, notify_msg, index);
+            }
             log_activity(session->ip_addr, prev_user, "LOGOUT", "SUCCESS");
             snprintf(response, sizeof(response), "%s|%d|Logged out%s",
                      RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
         } else {
             log_activity(session->ip_addr, "GUEST", "LOGOUT", "ERR_UNAUTHORIZED");
-            snprintf(response, sizeof(response), "%s|%d|Not logged in%s",
-                     RESP_ERR, ERR_UNAUTHORIZED, PROTOCOL_DELIMITER);
+            send_error(session->socket_fd, ERR_UNAUTHORIZED, "Not logged in");
+        }
+        return;
+    }
+
+    /* ---------------------------------------------------------------------
+     * 3. QUẢN LÝ PHÒNG ĐẤU GIÁ: CREATE_ROOM / LIST_ROOMS / JOIN_ROOM / LEAVE_ROOM
+     * --------------------------------------------------------------------- */
+    if (strcmp(cmd, CMD_CREATE_ROOM) == 0) {
+        if (!session->is_authenticated) {
+            send_error(session->socket_fd, ERR_UNAUTHORIZED, "Please login first");
+            return;
+        }
+        if (argc != 2 || fields[1][0] == '\0' || strchr(fields[1], ';') != NULL) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: CREATE_ROOM|room_name");
+            return;
+        }
+
+        int new_id = g_next_room_id;
+        StatusCode st = auction_register_room(new_id, fields[1], session->username);
+        if (st == STATUS_CREATED) {
+            g_next_room_id++;
+            log_activity(session->ip_addr, session->username, "CREATE_ROOM", "SUCCESS");
+            snprintf(response, sizeof(response), "%s|%d|%d|Room created: %s%s",
+                     RESP_OK, STATUS_CREATED, new_id, fields[1], PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+        } else {
+            log_activity(session->ip_addr, session->username, "CREATE_ROOM", "ERR");
+            send_error(session->socket_fd, st, "Failed to create room");
+        }
+        return;
+    }
+
+    if (strcmp(cmd, CMD_LIST_ROOMS) == 0) {
+        if (!session->is_authenticated) {
+            send_error(session->socket_fd, ERR_UNAUTHORIZED, "Please login first");
+            return;
+        }
+
+        char rooms_buf[MAX_LINE_LENGTH - 32] = {0};
+        size_t offset = 0;
+        int found_rooms = 0;
+
+        for (int r_id = 1; r_id < g_next_room_id; r_id++) {
+            AuctionRoom *room = auction_get_room(r_id);
+            if (room == NULL) {
+                continue;
+            }
+
+            int members = 0;
+            for (int c = 0; c < MAX_CLIENTS; c++) {
+                if (g_sessions[c].socket_fd >= 0 &&
+                    g_sessions[c].is_authenticated &&
+                    g_sessions[c].current_room_id == r_id) {
+                    members++;
+                }
+            }
+
+            int w = snprintf(rooms_buf + offset, sizeof(rooms_buf) - offset,
+                             "%s%d:%s:%s:%d",
+                             (found_rooms > 0) ? ";" : "",
+                             room->room_id, room->name, room->owner, members);
+            if (w < 0 || (size_t)w >= sizeof(rooms_buf) - offset) {
+                break;
+            }
+            offset += (size_t)w;
+            found_rooms++;
+        }
+
+        if (found_rooms == 0) {
+            snprintf(response, sizeof(response), "%s|%d|EMPTY%s",
+                     RESP_OK, STATUS_SUCCESS, PROTOCOL_DELIMITER);
+        } else {
+            snprintf(response, sizeof(response), "%s|%d|%s%s",
+                     RESP_OK, STATUS_SUCCESS, rooms_buf, PROTOCOL_DELIMITER);
         }
         send_raw(session->socket_fd, response);
         return;
     }
 
-    // Lệnh chưa hỗ trợ
+    if (strcmp(cmd, CMD_JOIN_ROOM) == 0) {
+        if (!session->is_authenticated) {
+            send_error(session->socket_fd, ERR_UNAUTHORIZED, "Please login first");
+            return;
+        }
+        int room_id = 0;
+        if (argc != 2 || !parse_int(fields[1], &room_id)) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: JOIN_ROOM|room_id");
+            return;
+        }
+        if (session->current_room_id != -1) {
+            send_error(session->socket_fd, ERR_ALREADY_IN_ROOM, "Already in a room");
+            return;
+        }
+        if (auction_get_room(room_id) == NULL) {
+            send_error(session->socket_fd, ERR_ROOM_NOT_FOUND, "Room not found");
+            return;
+        }
+
+        session->current_room_id = room_id;
+        log_activity(session->ip_addr, session->username, "JOIN_ROOM", "SUCCESS");
+
+        snprintf(response, sizeof(response), "%s|%d|Joined room %d%s",
+                 RESP_OK, STATUS_SUCCESS, room_id, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
+
+        snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%s%s",
+                 RESP_NOTIFY, EVENT_USER_JOINED, session->username, PROTOCOL_DELIMITER);
+        broadcast_to_room(room_id, notify_msg, index);
+        return;
+    }
+
+    if (strcmp(cmd, CMD_LEAVE_ROOM) == 0) {
+        if (!session->is_authenticated) {
+            send_error(session->socket_fd, ERR_UNAUTHORIZED, "Please login first");
+            return;
+        }
+        if (session->current_room_id <= 0) {
+            send_error(session->socket_fd, ERR_NOT_IN_ROOM, "Not in any room");
+            return;
+        }
+
+        int old_room = session->current_room_id;
+        session->current_room_id = -1;
+        log_activity(session->ip_addr, session->username, "LEAVE_ROOM", "SUCCESS");
+
+        snprintf(response, sizeof(response), "%s|%d|Left room %d%s",
+                 RESP_OK, STATUS_SUCCESS, old_room, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
+
+        snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%s%s",
+                 RESP_NOTIFY, EVENT_USER_LEFT, session->username, PROTOCOL_DELIMITER);
+        broadcast_to_room(old_room, notify_msg, index);
+        return;
+    }
+
+    /* ---------------------------------------------------------------------
+     * 4. QUẢN LÝ VẬT PHẨM: ADD_ITEM / DEL_ITEM / LIST_ITEMS
+     * --------------------------------------------------------------------- */
+    if (strcmp(cmd, CMD_ADD_ITEM) == 0) {
+        int room_id = 0;
+        long start_price = 0;
+        long buy_now_price = 0;
+
+        if ((argc != 5 && argc != 6) ||
+            !parse_int(fields[1], &room_id) ||
+            !parse_long(fields[3], &start_price) ||
+            !parse_long(fields[4], &buy_now_price)) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST,
+                       "Usage: ADD_ITEM|room_id|name|start_price|buy_now_price|desc");
+            return;
+        }
+
+        const char *desc = (argc == 6) ? fields[5] : "";
+        int new_item_id = 0;
+        StatusCode st = auction_add_item(session, room_id, fields[2],
+                                         start_price, buy_now_price, desc, &new_item_id);
+
+        if (st == STATUS_CREATED) {
+            log_activity(session->ip_addr, session->username, "ADD_ITEM", "SUCCESS");
+            snprintf(response, sizeof(response), "%s|%d|%d|Item added: %s%s",
+                     RESP_OK, STATUS_CREATED, new_item_id, fields[2], PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+
+            snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%d|%s|%ld|%ld|%s%s",
+                     RESP_NOTIFY, EVENT_NEW_ITEM, new_item_id, fields[2],
+                     start_price, buy_now_price, desc, PROTOCOL_DELIMITER);
+            broadcast_to_room(room_id, notify_msg, index);
+        } else {
+            log_activity(session->ip_addr,
+                         session->is_authenticated ? session->username : "GUEST",
+                         "ADD_ITEM", "ERR");
+            send_error(session->socket_fd, st, "Failed to add item");
+        }
+        return;
+    }
+
+    if (strcmp(cmd, CMD_DEL_ITEM) == 0) {
+        int room_id = 0;
+        int item_id = 0;
+        if (argc != 3 || !parse_int(fields[1], &room_id) || !parse_int(fields[2], &item_id)) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: DEL_ITEM|room_id|item_id");
+            return;
+        }
+
+        StatusCode st = auction_del_item(session, room_id, item_id);
+        if (st == STATUS_SUCCESS) {
+            log_activity(session->ip_addr, session->username, "DEL_ITEM", "SUCCESS");
+            snprintf(response, sizeof(response), "%s|%d|Item %d deleted%s",
+                     RESP_OK, STATUS_SUCCESS, item_id, PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+        } else {
+            log_activity(session->ip_addr,
+                         session->is_authenticated ? session->username : "GUEST",
+                         "DEL_ITEM", "ERR");
+            send_error(session->socket_fd, st, "Failed to delete item");
+        }
+        return;
+    }
+
+    if (strcmp(cmd, CMD_LIST_ITEMS) == 0) {
+        int room_id = 0;
+        if (argc != 2 || !parse_int(fields[1], &room_id)) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: LIST_ITEMS|room_id");
+            return;
+        }
+
+        char items_buf[MAX_LINE_LENGTH - 32];
+        StatusCode st = auction_list_items(session, room_id, items_buf, sizeof(items_buf));
+        if (st == STATUS_SUCCESS) {
+            snprintf(response, sizeof(response), "%s|%d|%s%s",
+                     RESP_OK, STATUS_SUCCESS, items_buf, PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+        } else {
+            send_error(session->socket_fd, st, "Failed to list items");
+        }
+        return;
+    }
+
+    /* ---------------------------------------------------------------------
+     * 5. ĐẤU GIÁ & MUA NGAY: START_AUCTION / BID / BUY_NOW
+     * --------------------------------------------------------------------- */
+    if (strcmp(cmd, CMD_START_AUCTION) == 0) {
+        int room_id = 0;
+        if (argc != 2 || !parse_int(fields[1], &room_id)) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: START_AUCTION|room_id");
+            return;
+        }
+
+        AuctionItem started;
+        StatusCode st = auction_start(session, room_id, &started);
+        if (st == STATUS_SUCCESS) {
+            log_activity(session->ip_addr, session->username, "START_AUCTION", "SUCCESS");
+            snprintf(response, sizeof(response), "%s|%d|%d|Auction started: %s%s",
+                     RESP_OK, STATUS_SUCCESS, started.item_id, started.name, PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+
+            snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%d|%s|%ld|%ld|%s%s",
+                     RESP_NOTIFY, EVENT_NEW_ITEM, started.item_id, started.name,
+                     started.start_price, started.buy_now_price, started.description,
+                     PROTOCOL_DELIMITER);
+            broadcast_to_room(room_id, notify_msg, -1);
+        } else {
+            log_activity(session->ip_addr,
+                         session->is_authenticated ? session->username : "GUEST",
+                         "START_AUCTION", "ERR");
+            send_error(session->socket_fd, st, "Failed to start auction");
+        }
+        return;
+    }
+
+    if (strcmp(cmd, CMD_BID) == 0) {
+        int room_id = 0;
+        int item_id = 0;
+        long amount = 0;
+
+        if (argc != 4 ||
+            !parse_int(fields[1], &room_id) ||
+            !parse_int(fields[2], &item_id) ||
+            !parse_long(fields[3], &amount)) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: BID|room_id|item_id|amount");
+            return;
+        }
+
+        AuctionItem updated;
+        StatusCode st = auction_bid(session, room_id, item_id, amount, &updated);
+        if (st == STATUS_SUCCESS) {
+            log_activity(session->ip_addr, session->username, "BID", "SUCCESS");
+            snprintf(response, sizeof(response), "%s|%d|%d|%ld|Bid accepted%s",
+                     RESP_OK, STATUS_SUCCESS, updated.item_id, updated.current_price,
+                     PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+
+            snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%d|%s|%ld%s",
+                     RESP_NOTIFY, EVENT_NEW_BID, updated.item_id,
+                     session->username, updated.current_price, PROTOCOL_DELIMITER);
+            broadcast_to_room(room_id, notify_msg, -1);
+        } else {
+            log_activity(session->ip_addr,
+                         session->is_authenticated ? session->username : "GUEST",
+                         "BID", "ERR");
+            send_error(session->socket_fd, st, "Bid rejected");
+        }
+        return;
+    }
+
+    if (strcmp(cmd, CMD_BUY_NOW) == 0) {
+        int room_id = 0;
+        int item_id = 0;
+        if (argc != 3 || !parse_int(fields[1], &room_id) || !parse_int(fields[2], &item_id)) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: BUY_NOW|room_id|item_id");
+            return;
+        }
+
+        AuctionItem sold;
+        AuctionItem next_item;
+        bool has_next = false;
+        StatusCode st = auction_buy_now(session, room_id, item_id, &sold, &next_item, &has_next);
+
+        if (st == STATUS_SUCCESS) {
+            log_activity(session->ip_addr, session->username, "BUY_NOW", "SUCCESS");
+            snprintf(response, sizeof(response), "%s|%d|%d|%ld|Bought now successfully%s",
+                     RESP_OK, STATUS_SUCCESS, sold.item_id, sold.current_price, PROTOCOL_DELIMITER);
+            send_raw(session->socket_fd, response);
+
+            snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%d|%s|%ld|BUY_NOW%s",
+                     RESP_NOTIFY, EVENT_ITEM_SOLD, sold.item_id,
+                     sold.highest_bidder, sold.current_price, PROTOCOL_DELIMITER);
+            broadcast_to_room(room_id, notify_msg, -1);
+
+            if (has_next) {
+                snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%d|%s|%ld|%ld|%s%s",
+                         RESP_NOTIFY, EVENT_NEW_ITEM, next_item.item_id, next_item.name,
+                         next_item.start_price, next_item.buy_now_price, next_item.description,
+                         PROTOCOL_DELIMITER);
+                broadcast_to_room(room_id, notify_msg, -1);
+            }
+        } else {
+            log_activity(session->ip_addr,
+                         session->is_authenticated ? session->username : "GUEST",
+                         "BUY_NOW", "ERR");
+            send_error(session->socket_fd, st, "Buy now rejected");
+        }
+        return;
+    }
+
+    /* ---------------------------------------------------------------------
+     * 6. LỆNH KHÔNG HỢP LỆ
+     * --------------------------------------------------------------------- */
     log_activity(session->ip_addr,
                  session->is_authenticated ? session->username : "GUEST",
                  line,
                  "ERR_UNKNOWN_COMMAND");
 
     snprintf(response, sizeof(response), "%s|%d|Unknown command: %s%s",
-             RESP_ERR, ERR_UNKNOWN_COMMAND, line, PROTOCOL_DELIMITER);
+             RESP_ERR, ERR_UNKNOWN_COMMAND, cmd, PROTOCOL_DELIMITER);
     send_raw(session->socket_fd, response);
 }
 
@@ -363,7 +707,6 @@ static void handle_client_io(int index) {
 
     ssize_t bytes_read = recv(session->socket_fd, recv_tmp, sizeof(recv_tmp), 0);
     if (bytes_read == 0) {
-        // Client đóng kết nối (FIN)
         disconnect_client(index, "EOF_CLOSED_BY_PEER");
         return;
     }
@@ -375,18 +718,13 @@ static void handle_client_io(int index) {
         return;
     }
 
-    // Nạp byte-stream vào bộ đệm riêng của client
     StreamStatus push_st = stream_push(session, recv_tmp, (size_t)bytes_read);
     if (push_st == STREAM_BUFFER_OVERFLOW) {
-        char err_msg[128];
-        snprintf(err_msg, sizeof(err_msg), "%s|%d|Receive buffer overflow%s",
-                 RESP_ERR, ERR_LINE_TOO_LONG, PROTOCOL_DELIMITER);
-        send_raw(session->socket_fd, err_msg);
+        send_error(session->socket_fd, ERR_LINE_TOO_LONG, "Receive buffer overflow");
         disconnect_client(index, "BUFFER_OVERFLOW");
         return;
     }
 
-    // Vòng lặp tách tất cả các lệnh hoàn chỉnh kết thúc bằng \r\n (xử lý dính gói)
     char line[MAX_LINE_LENGTH];
     while (session->socket_fd >= 0) {
         StreamStatus pop_st = stream_pop_line(session, line, sizeof(line));
@@ -394,13 +732,9 @@ static void handle_client_io(int index) {
             session->last_active_at = time(NULL);
             dispatch_command(index, line);
         } else if (pop_st == STREAM_NEED_MORE_DATA) {
-            // Chưa đủ \r\n -> thoát vòng lặp chờ lần recv() tiếp theo
             break;
         } else if (pop_st == STREAM_LINE_TOO_LONG) {
-            char err_msg[128];
-            snprintf(err_msg, sizeof(err_msg), "%s|%d|Command line exceeds max length%s",
-                     RESP_ERR, ERR_LINE_TOO_LONG, PROTOCOL_DELIMITER);
-            send_raw(session->socket_fd, err_msg);
+            send_error(session->socket_fd, ERR_LINE_TOO_LONG, "Command line exceeds max length");
             disconnect_client(index, "LINE_TOO_LONG");
             break;
         } else {
@@ -410,11 +744,46 @@ static void handle_client_io(int index) {
 }
 
 /**
- * Hook kiểm tra bộ đếm thời gian đấu giá (3 phút + cảnh báo 3 lần) mỗi chu kỳ select()
+ * Kiểm tra bộ đếm thời gian đấu giá (3 phút + cảnh báo 3 lần) mỗi chu kỳ select()
+ * và broadcast NOTIFY|COUNTDOWN hoặc NOTIFY|ITEM_SOLD tới toàn bộ phòng.
  */
 static void on_timer_tick(bool fast_timer) {
-    (void)fast_timer;
-    // Sẽ tích hợp check_room_timers() ở giai đoạn ghép module phòng đấu giá
+    AuctionTimerEvent events[MAX_ROOMS];
+    int count = auction_check_timers(fast_timer, events, MAX_ROOMS);
+
+    char notify_msg[MAX_LINE_LENGTH];
+    for (int i = 0; i < count; i++) {
+        AuctionTimerEvent *ev = &events[i];
+        const char *leader = (ev->item.highest_bidder[0] != '\0')
+                             ? ev->item.highest_bidder
+                             : "NONE";
+
+        if (ev->type == TIMER_EVENT_COUNTDOWN) {
+            snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%d|%d|%ld|%s%s",
+                     RESP_NOTIFY, EVENT_COUNTDOWN, ev->warning_attempt,
+                     ev->item.item_id, ev->item.current_price, leader,
+                     PROTOCOL_DELIMITER);
+            broadcast_to_room(ev->room_id, notify_msg, -1);
+
+            log_activity("SYSTEM", leader, "COUNTDOWN", "NOTIFY_SENT");
+        } else if (ev->type == TIMER_EVENT_ITEM_SOLD) {
+            snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%d|%s|%ld|TIMEOUT%s",
+                     RESP_NOTIFY, EVENT_ITEM_SOLD, ev->item.item_id,
+                     leader, ev->item.current_price, PROTOCOL_DELIMITER);
+            broadcast_to_room(ev->room_id, notify_msg, -1);
+
+            log_activity("SYSTEM", leader, "ITEM_SOLD", "TIMEOUT");
+
+            if (ev->has_next_item) {
+                snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%d|%s|%ld|%ld|%s%s",
+                         RESP_NOTIFY, EVENT_NEW_ITEM, ev->next_item.item_id,
+                         ev->next_item.name, ev->next_item.start_price,
+                         ev->next_item.buy_now_price, ev->next_item.description,
+                         PROTOCOL_DELIMITER);
+                broadcast_to_room(ev->room_id, notify_msg, -1);
+            }
+        }
+    }
 }
 
 int main(int argc, char *argv[]) {
@@ -432,7 +801,6 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Bỏ qua SIGPIPE để tránh sập server khi ghi vào socket đã đóng; bắt SIGINT/SIGTERM để thoát an toàn
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
@@ -465,6 +833,7 @@ int main(int argc, char *argv[]) {
     }
 
     init_sessions();
+    auction_init();
 
     printf("=== Online Auction Server listening on port %d (fast_timer=%s) ===\n",
            port, fast_timer ? "ON" : "OFF");
@@ -486,7 +855,6 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // Đặt timeout = 1 giây để select() không chặn vĩnh viễn và đảm bảo tick timer đều đặn
         struct timeval timeout;
         timeout.tv_sec = 1;
         timeout.tv_usec = 0;
@@ -500,12 +868,10 @@ int main(int argc, char *argv[]) {
             break;
         }
 
-        // 1. Xử lý kết nối mới
         if (activity > 0 && FD_ISSET(listener_fd, &readfds)) {
             accept_new_client(listener_fd);
         }
 
-        // 2. Xử lý dữ liệu hoặc ngắt kết nối từ các client hiện có
         if (activity > 0) {
             for (int i = 0; i < MAX_CLIENTS; i++) {
                 int fd = g_sessions[i].socket_fd;
@@ -515,11 +881,9 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // 3. Kiểm tra bộ đếm thời gian đấu giá mỗi vòng lặp (tối đa 1s/lần)
         on_timer_tick(fast_timer);
     }
 
-    // Dọn dẹp toàn bộ kết nối khi tắt Server
     printf("\n[Server] Shutting down...\n");
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (g_sessions[i].socket_fd >= 0) {
