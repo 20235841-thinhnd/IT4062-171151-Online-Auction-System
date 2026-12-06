@@ -31,7 +31,7 @@ typedef struct {
     char highest_bidder[MAX_USERNAME_LEN];  // Người đang giữ giá cao nhất (rỗng nếu chưa ai trả giá)
     ItemStatus status;                      // Trạng thái hiện tại (PENDING / ACTIVE / SOLD)
 
-    // Các trường phục vụ đếm ngược chốt đơn (sẽ dùng ở Commit 2 & 3)
+    // Các trường phục vụ đếm ngược chốt đơn (Timer)
     time_t last_bid_time;                   // Mốc thời gian bắt đầu hoặc có lượt tố giá gần nhất
     int warning_count;                      // Số lần đã phát cảnh báo (0..3)
     time_t last_warning_time;               // Mốc thời gian phát cảnh báo gần nhất
@@ -57,7 +57,6 @@ void auction_init(void);
 
 /**
  * Đăng ký một phòng đấu giá vào module quản lý vật phẩm
- * (Dùng khi tạo phòng mới hoặc thiết lập môi trường Unit Test).
  */
 StatusCode auction_register_room(int room_id, const char *room_name, const char *owner);
 
@@ -67,19 +66,17 @@ StatusCode auction_register_room(int room_id, const char *room_name, const char 
 AuctionRoom *auction_get_room(int room_id);
 
 /**
+ * Lấy vật phẩm đang ở trạng thái ITEM_ACTIVE trong phòng (trả về NULL nếu chưa có).
+ */
+AuctionItem *auction_get_active_item(AuctionRoom *room);
+
+/**
  * Chuyển đổi mã trạng thái ItemStatus sang chuỗi dễ đọc ("PENDING", "ACTIVE", "SOLD")
  */
 const char *auction_item_status_str(ItemStatus status);
 
 /**
  * Đăng vật phẩm mới vào hàng đợi của phòng đấu giá (ADD_ITEM).
- * Quy tắc:
- * - Người dùng phải đã đăng nhập và đang ở đúng phòng room_id.
- * - Chỉ chủ phòng mới có quyền đăng vật phẩm.
- * - Giá khởi điểm > 0 và giá mua ngay > giá khởi điểm.
- *
- * @param out_item_id Con trỏ nhận lại item_id vừa được cấp phát (có thể truyền NULL)
- * @return STATUS_CREATED (201) nếu thành công, ngược lại trả về mã lỗi StatusCode.
  */
 StatusCode auction_add_item(const ClientSession *session,
                             int room_id,
@@ -91,25 +88,61 @@ StatusCode auction_add_item(const ClientSession *session,
 
 /**
  * Xóa vật phẩm khỏi hàng đợi của phòng đấu giá (DEL_ITEM).
- * Quy tắc:
- * - Chỉ chủ phòng mới có quyền xóa.
- * - Chỉ được phép xóa khi vật phẩm đang ở trạng thái ITEM_PENDING (chưa lên sàn).
- *
- * @return STATUS_SUCCESS (200) nếu xóa thành công, ngược lại trả về mã lỗi StatusCode.
  */
 StatusCode auction_del_item(const ClientSession *session, int room_id, int item_id);
 
 /**
- * Lấy danh sách toàn bộ vật phẩm trong phòng dưới dạng chuỗi định dạng gọn:
- * - Nếu phòng chưa có vật phẩm nào: ghi "EMPTY" vào out_buf.
- * - Nếu có vật phẩm: mỗi vật phẩm cách nhau bởi dấu ';', các trường cách nhau bởi ':':
- *   "item_id:name:start_price:current_price:buy_now_price:status:highest_bidder"
- *
- * @return STATUS_SUCCESS (200) nếu thành công, ngược lại trả về mã lỗi StatusCode.
+ * Lấy danh sách toàn bộ vật phẩm trong phòng dưới dạng chuỗi định dạng gọn (LIST_ITEMS).
  */
 StatusCode auction_list_items(const ClientSession *session,
                               int room_id,
                               char *out_buf,
                               size_t buf_size);
+
+/**
+ * Chủ phòng kích hoạt vật phẩm PENDING đầu tiên trong hàng đợi lên sàn (START_AUCTION).
+ *
+ * @param out_started_item Con trỏ nhận bản sao vật phẩm vừa lên sàn (có thể truyền NULL)
+ * @return STATUS_SUCCESS (200) nếu thành công,
+ *         ERR_FORBIDDEN (4030) nếu không phải chủ phòng,
+ *         ERR_ITEM_ALREADY_ACTIVE (4090) nếu phòng đang có vật phẩm đấu giá,
+ *         ERR_NO_ACTIVE_ITEM (4091) nếu hàng đợi không còn vật phẩm PENDING.
+ */
+StatusCode auction_start(const ClientSession *session,
+                         int room_id,
+                         AuctionItem *out_started_item);
+
+/**
+ * Người tham gia đặt giá mới cho vật phẩm đang đấu giá (BID).
+ * Quy tắc:
+ * - Người tố phải đăng nhập, ở trong phòng và không phải chủ phòng.
+ * - Không phải người đang giữ giá cao nhất hiện tại.
+ * - Mức giá mới >= current_price + MIN_BID_INCREMENT (10.000đ).
+ * - Cập nhật giá mới, người dẫn đầu mới và reset đồng hồ đếm ngược.
+ *
+ * @param out_updated_item Con trỏ nhận bản sao vật phẩm sau khi cập nhật giá (có thể truyền NULL)
+ * @return STATUS_SUCCESS (200) nếu thành công, ngược lại trả về mã lỗi StatusCode.
+ */
+StatusCode auction_bid(const ClientSession *session,
+                       int room_id,
+                       int item_id,
+                       long amount,
+                       AuctionItem *out_updated_item);
+
+/**
+ * Người tham gia chốt mua ngay vật phẩm đang đấu giá theo giá buy_now_price (BUY_NOW).
+ * Sau khi chốt bán (ITEM_SOLD), tự động đưa vật phẩm PENDING kế tiếp lên sàn (ITEM_ACTIVE).
+ *
+ * @param out_sold_item Con trỏ nhận thông tin vật phẩm vừa chốt bán (có thể truyền NULL)
+ * @param out_next_item Con trỏ nhận thông tin vật phẩm kế tiếp được đưa lên sàn (có thể truyền NULL)
+ * @param out_has_next  Con trỏ cho biết có vật phẩm kế tiếp lên sàn hay không (có thể truyền NULL)
+ * @return STATUS_SUCCESS (200) nếu thành công, ngược lại trả về mã lỗi StatusCode.
+ */
+StatusCode auction_buy_now(const ClientSession *session,
+                           int room_id,
+                           int item_id,
+                           AuctionItem *out_sold_item,
+                           AuctionItem *out_next_item,
+                           bool *out_has_next);
 
 #endif /* AUCTION_H */
