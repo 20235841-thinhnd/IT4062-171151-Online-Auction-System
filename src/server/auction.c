@@ -325,7 +325,6 @@ StatusCode auction_start(const ClientSession *session,
         return ERR_FORBIDDEN;
     }
 
-    // Nếu phòng đang có vật phẩm đấu giá thì không thể bắt đầu vật phẩm khác
     if (auction_get_active_item(room) != NULL) {
         return ERR_ITEM_ALREADY_ACTIVE;
     }
@@ -360,7 +359,6 @@ StatusCode auction_bid(const ClientSession *session,
         return ERR_NOT_IN_ROOM;
     }
 
-    // Chủ phòng không được phép tự đấu giá vật phẩm của mình
     if (strcmp(room->owner, session->username) == 0) {
         return ERR_OWNER_CANNOT_BID;
     }
@@ -374,13 +372,11 @@ StatusCode auction_bid(const ClientSession *session,
         return ERR_ITEM_NOT_FOUND;
     }
 
-    // Chặn người đang giữ giá cao nhất tự nâng giá của chính mình
     if (active->highest_bidder[0] != '\0' &&
         strcmp(active->highest_bidder, session->username) == 0) {
         return ERR_BID_SELF_LEADING;
     }
 
-    // Mức giá mới phải lớn hơn giá hiện tại tối thiểu 10.000đ
     if (amount < active->current_price + MIN_BID_INCREMENT) {
         return ERR_BID_TOO_LOW;
     }
@@ -419,7 +415,6 @@ StatusCode auction_buy_now(const ClientSession *session,
         return ERR_NOT_IN_ROOM;
     }
 
-    // Chủ phòng không được tự mua ngay vật phẩm của mình
     if (strcmp(room->owner, session->username) == 0) {
         return ERR_OWNER_CANNOT_BID;
     }
@@ -455,4 +450,91 @@ StatusCode auction_buy_now(const ClientSession *session,
     }
 
     return STATUS_SUCCESS;
+}
+
+int auction_check_timers_at(time_t now,
+                            bool fast_timer,
+                            AuctionTimerEvent out_events[],
+                            int max_events) {
+    if (out_events == NULL || max_events <= 0) {
+        return 0;
+    }
+
+    const time_t bid_timeout = fast_timer ? FAST_BID_TIMEOUT_SEC : DEFAULT_BID_TIMEOUT_SEC;
+    const time_t warn_interval = fast_timer ? FAST_WARN_INTERVAL : DEFAULT_WARN_INTERVAL;
+    int event_count = 0;
+
+    for (int i = 0; i < MAX_ROOMS; i++) {
+        if (!g_rooms[i].is_used) {
+            continue;
+        }
+
+        AuctionItem *active = auction_get_active_item(&g_rooms[i]);
+        if (active == NULL) {
+            continue;
+        }
+
+        if (event_count >= max_events) {
+            break;
+        }
+
+        if (active->warning_count == 0) {
+            // Chưa có cảnh báo nào -> Kiểm tra hết thời gian chờ 180s (hoặc 10s fast-timer)
+            if ((now - active->last_bid_time) >= bid_timeout) {
+                active->warning_count = 1;
+                active->last_warning_time = now;
+
+                AuctionTimerEvent *ev = &out_events[event_count++];
+                memset(ev, 0, sizeof(AuctionTimerEvent));
+                ev->type = TIMER_EVENT_COUNTDOWN;
+                ev->room_id = g_rooms[i].room_id;
+                ev->warning_attempt = 1;
+                ev->item = *active;
+                ev->has_next_item = false;
+            }
+        } else if (active->warning_count < MAX_WARNING_COUNT) {
+            // Đang ở cảnh báo lần 1 hoặc 2 -> Phát tiếp lần 2 hoặc 3 sau mỗi warn_interval (15s hoặc 3s)
+            if ((now - active->last_warning_time) >= warn_interval) {
+                active->warning_count++;
+                active->last_warning_time = now;
+
+                AuctionTimerEvent *ev = &out_events[event_count++];
+                memset(ev, 0, sizeof(AuctionTimerEvent));
+                ev->type = TIMER_EVENT_COUNTDOWN;
+                ev->room_id = g_rooms[i].room_id;
+                ev->warning_attempt = active->warning_count;
+                ev->item = *active;
+                ev->has_next_item = false;
+            }
+        } else {
+            // Đã phát đủ 3 lần cảnh báo -> Sau thêm 1 khoảng warn_interval thì tự động chốt đơn
+            if ((now - active->last_warning_time) >= warn_interval) {
+                active->status = ITEM_SOLD;
+
+                AuctionTimerEvent *ev = &out_events[event_count++];
+                memset(ev, 0, sizeof(AuctionTimerEvent));
+                ev->type = TIMER_EVENT_ITEM_SOLD;
+                ev->room_id = g_rooms[i].room_id;
+                ev->warning_attempt = active->warning_count;
+                ev->item = *active;
+
+                // Tự động chuyển sang vật phẩm PENDING kế tiếp trong hàng đợi
+                AuctionItem *next = promote_next_pending_item(&g_rooms[i], now);
+                if (next != NULL) {
+                    ev->has_next_item = true;
+                    ev->next_item = *next;
+                } else {
+                    ev->has_next_item = false;
+                }
+            }
+        }
+    }
+
+    return event_count;
+}
+
+int auction_check_timers(bool fast_timer,
+                         AuctionTimerEvent out_events[],
+                         int max_events) {
+    return auction_check_timers_at(time(NULL), fast_timer, out_events, max_events);
 }
