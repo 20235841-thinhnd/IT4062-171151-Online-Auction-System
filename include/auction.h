@@ -6,8 +6,12 @@
 #include <stddef.h>
 #include <time.h>
 
-#define MAX_ROOMS           32
-#define MAX_ITEMS_PER_ROOM  32
+#define MAX_ROOMS               32
+#define MAX_ITEMS_PER_ROOM      32
+
+/* Các mốc thời gian cho chế độ --fast-timer khi demo/kiểm thử */
+#define FAST_BID_TIMEOUT_SEC    10
+#define FAST_WARN_INTERVAL      3
 
 /**
  * Trạng thái vòng đời của một vật phẩm đấu giá
@@ -49,6 +53,26 @@ typedef struct {
     int item_count;                         // Tổng số vật phẩm hiện có trong phòng
     int next_item_id;                       // Bộ đếm cấp phát item_id tự động
 } AuctionRoom;
+
+/**
+ * Loại sự kiện sinh ra từ bộ đếm thời gian đấu giá
+ */
+typedef enum {
+    TIMER_EVENT_COUNTDOWN = 1,  // Phát cảnh báo đếm ngược lần 1, 2 hoặc 3 (EVENT_COUNTDOWN)
+    TIMER_EVENT_ITEM_SOLD = 2   // Hết lần cảnh báo 3 -> Tự động chốt đơn (EVENT_ITEM_SOLD)
+} AuctionTimerEventType;
+
+/**
+ * Cấu trúc mô tả một sự kiện Timer để Server broadcast tới các thành viên trong phòng
+ */
+typedef struct {
+    AuctionTimerEventType type; // Loại sự kiện (COUNTDOWN hoặc ITEM_SOLD)
+    int room_id;                // ID phòng phát sinh sự kiện
+    int warning_attempt;        // Lần cảnh báo thứ mấy (1..3)
+    AuctionItem item;           // Bản sao thông tin vật phẩm tại thời điểm phát sinh sự kiện
+    bool has_next_item;         // true nếu vừa chốt đơn và có vật phẩm kế tiếp được đưa lên sàn
+    AuctionItem next_item;      // Bản sao vật phẩm kế tiếp (hợp lệ khi has_next_item == true)
+} AuctionTimerEvent;
 
 /**
  * Khởi tạo / đặt lại toàn bộ bảng quản lý phòng và vật phẩm đấu giá
@@ -101,12 +125,6 @@ StatusCode auction_list_items(const ClientSession *session,
 
 /**
  * Chủ phòng kích hoạt vật phẩm PENDING đầu tiên trong hàng đợi lên sàn (START_AUCTION).
- *
- * @param out_started_item Con trỏ nhận bản sao vật phẩm vừa lên sàn (có thể truyền NULL)
- * @return STATUS_SUCCESS (200) nếu thành công,
- *         ERR_FORBIDDEN (4030) nếu không phải chủ phòng,
- *         ERR_ITEM_ALREADY_ACTIVE (4090) nếu phòng đang có vật phẩm đấu giá,
- *         ERR_NO_ACTIVE_ITEM (4091) nếu hàng đợi không còn vật phẩm PENDING.
  */
 StatusCode auction_start(const ClientSession *session,
                          int room_id,
@@ -114,14 +132,6 @@ StatusCode auction_start(const ClientSession *session,
 
 /**
  * Người tham gia đặt giá mới cho vật phẩm đang đấu giá (BID).
- * Quy tắc:
- * - Người tố phải đăng nhập, ở trong phòng và không phải chủ phòng.
- * - Không phải người đang giữ giá cao nhất hiện tại.
- * - Mức giá mới >= current_price + MIN_BID_INCREMENT (10.000đ).
- * - Cập nhật giá mới, người dẫn đầu mới và reset đồng hồ đếm ngược.
- *
- * @param out_updated_item Con trỏ nhận bản sao vật phẩm sau khi cập nhật giá (có thể truyền NULL)
- * @return STATUS_SUCCESS (200) nếu thành công, ngược lại trả về mã lỗi StatusCode.
  */
 StatusCode auction_bid(const ClientSession *session,
                        int room_id,
@@ -131,12 +141,6 @@ StatusCode auction_bid(const ClientSession *session,
 
 /**
  * Người tham gia chốt mua ngay vật phẩm đang đấu giá theo giá buy_now_price (BUY_NOW).
- * Sau khi chốt bán (ITEM_SOLD), tự động đưa vật phẩm PENDING kế tiếp lên sàn (ITEM_ACTIVE).
- *
- * @param out_sold_item Con trỏ nhận thông tin vật phẩm vừa chốt bán (có thể truyền NULL)
- * @param out_next_item Con trỏ nhận thông tin vật phẩm kế tiếp được đưa lên sàn (có thể truyền NULL)
- * @param out_has_next  Con trỏ cho biết có vật phẩm kế tiếp lên sàn hay không (có thể truyền NULL)
- * @return STATUS_SUCCESS (200) nếu thành công, ngược lại trả về mã lỗi StatusCode.
  */
 StatusCode auction_buy_now(const ClientSession *session,
                            int room_id,
@@ -144,5 +148,30 @@ StatusCode auction_buy_now(const ClientSession *session,
                            AuctionItem *out_sold_item,
                            AuctionItem *out_next_item,
                            bool *out_has_next);
+
+/**
+ * Kiểm tra bộ đếm thời gian của tất cả các phòng tại mốc thời gian `now` chỉ định
+ * (Hỗ trợ truyền mốc thời gian giả lập khi chạy Unit Test).
+ *
+ * Quy tắc:
+ * - Chế độ thường: chờ 180s (DEFAULT_BID_TIMEOUT_SEC), cảnh báo 3 lần cách nhau 15s (DEFAULT_WARN_INTERVAL).
+ * - Chế độ fast_timer: chờ 10s (FAST_BID_TIMEOUT_SEC), cảnh báo 3 lần cách nhau 3s (FAST_WARN_INTERVAL).
+ * - Sau lần cảnh báo thứ 3 + 1 khoảng interval mà không có lượt tố mới:
+ *   tự động chốt đơn (ITEM_SOLD) và đưa vật phẩm PENDING kế tiếp lên sàn.
+ *
+ * @return Số lượng sự kiện AuctionTimerEvent được ghi vào mảng out_events.
+ */
+int auction_check_timers_at(time_t now,
+                            bool fast_timer,
+                            AuctionTimerEvent out_events[],
+                            int max_events);
+
+/**
+ * Kiểm tra bộ đếm thời gian tại thời điểm hiện tại của hệ thống `time(NULL)`
+ * (Được gọi mỗi 1 giây trong vòng lặp select() của Server).
+ */
+int auction_check_timers(bool fast_timer,
+                         AuctionTimerEvent out_events[],
+                         int max_events);
 
 #endif /* AUCTION_H */
