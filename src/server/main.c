@@ -393,7 +393,12 @@ static void dispatch_command(int index, const char *line) {
     }
 
     if (strcmp(cmd, CMD_LIST_ROOMS) == 0) {
+        if (argc != 1) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: LIST_ROOMS");
+            return;
+        }
         if (!session->is_authenticated) {
+            log_activity(session->ip_addr, "GUEST", "LIST_ROOMS", "ERR_UNAUTHORIZED");
             send_error(session->socket_fd, ERR_UNAUTHORIZED, "Please login first");
             return;
         }
@@ -401,6 +406,7 @@ static void dispatch_command(int index, const char *line) {
         char rooms_buf[MAX_LINE_LENGTH - 32] = {0};
         size_t offset = 0;
         int found_rooms = 0;
+        bool response_too_large = false;
 
         for (int r_id = 1; r_id < g_next_room_id; r_id++) {
             AuctionRoom *room = auction_get_room(r_id);
@@ -422,10 +428,18 @@ static void dispatch_command(int index, const char *line) {
                              (found_rooms > 0) ? ";" : "",
                              room->room_id, room->name, room->owner, members);
             if (w < 0 || (size_t)w >= sizeof(rooms_buf) - offset) {
+                response_too_large = true;
                 break;
             }
             offset += (size_t)w;
             found_rooms++;
+        }
+
+        if (response_too_large) {
+            log_activity(session->ip_addr, session->username, "LIST_ROOMS", "ERR_RESPONSE_TOO_LARGE");
+            send_error(session->socket_fd, ERR_INTERNAL_ERROR,
+                       "Room list exceeds the maximum response size");
+            return;
         }
 
         if (found_rooms == 0) {
@@ -435,6 +449,7 @@ static void dispatch_command(int index, const char *line) {
             snprintf(response, sizeof(response), "%s|%d|%s%s",
                      RESP_OK, STATUS_SUCCESS, rooms_buf, PROTOCOL_DELIMITER);
         }
+        log_activity(session->ip_addr, session->username, "LIST_ROOMS", "SUCCESS");
         send_raw(session->socket_fd, response);
         return;
     }
