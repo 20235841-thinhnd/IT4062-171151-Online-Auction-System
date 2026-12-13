@@ -1,6 +1,6 @@
 # Trình biên dịch và cờ cơ bản
 CC = gcc
-CFLAGS = -Wall -Wextra -g -Iinclude
+CFLAGS = -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L -Iinclude
 COV_FLAGS = --coverage -O0
 
 # Các thư mục dự án
