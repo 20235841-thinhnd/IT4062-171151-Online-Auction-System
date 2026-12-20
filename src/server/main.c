@@ -3,6 +3,7 @@
 #include "logger.h"
 #include "auth.h"
 #include "auction.h"
+#include "room.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,6 @@ static volatile sig_atomic_t g_running = 1;
 static ClientSession g_sessions[MAX_CLIENTS];
 
 /* Bộ đếm cấp phát room_id tự động */
-static int g_next_room_id = 1;
 
 static void handle_signal(int sig) {
     (void)sig;
@@ -166,7 +166,7 @@ static void disconnect_client(int index, const char *reason) {
 
     if (session->is_authenticated && session->current_room_id > 0) {
         int old_room = session->current_room_id;
-        session->current_room_id = -1;
+        room_leave(session);
 
         char notify_msg[256];
         snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%s%s",
@@ -346,6 +346,7 @@ static void dispatch_command(int index, const char *line) {
         strncpy(prev_user, session->username, sizeof(prev_user));
         int prev_room = session->current_room_id;
 
+        if (prev_room > 0) room_leave(session);
         StatusCode st = auth_logout(session);
         if (st == STATUS_SUCCESS) {
             if (prev_room > 0) {
@@ -377,10 +378,10 @@ static void dispatch_command(int index, const char *line) {
             return;
         }
 
-        int new_id = g_next_room_id;
-        StatusCode st = auction_register_room(new_id, fields[1], session->username);
+        int new_id = 0;
+        StatusCode st = room_create(session->username, fields[1], &new_id);
+        if (st == STATUS_CREATED) st = auction_register_room(new_id, fields[1], session->username);
         if (st == STATUS_CREATED) {
-            g_next_room_id++;
             log_activity(session->ip_addr, session->username, "CREATE_ROOM", "SUCCESS");
             snprintf(response, sizeof(response), "%s|%d|%d|Room created: %s%s",
                      RESP_OK, STATUS_CREATED, new_id, fields[1], PROTOCOL_DELIMITER);
@@ -408,25 +409,16 @@ static void dispatch_command(int index, const char *line) {
         int found_rooms = 0;
         bool response_too_large = false;
 
-        for (int r_id = 1; r_id < g_next_room_id; r_id++) {
-            AuctionRoom *room = auction_get_room(r_id);
+        for (int r_id = 1; r_id <= ROOM_MAX_ROOMS; r_id++) {
+            const RoomEntry *room = room_get(r_id);
             if (room == NULL) {
                 continue;
             }
 
-            int members = 0;
-            for (int c = 0; c < MAX_CLIENTS; c++) {
-                if (g_sessions[c].socket_fd >= 0 &&
-                    g_sessions[c].is_authenticated &&
-                    g_sessions[c].current_room_id == r_id) {
-                    members++;
-                }
-            }
-
             int w = snprintf(rooms_buf + offset, sizeof(rooms_buf) - offset,
-                             "%s%d:%s:%s:%d",
+                             "%s%d:%s:%s:%zu",
                              (found_rooms > 0) ? ";" : "",
-                             room->room_id, room->name, room->owner, members);
+                             room->id, room->name, room->owner, room_member_count(r_id));
             if (w < 0 || (size_t)w >= sizeof(rooms_buf) - offset) {
                 response_too_large = true;
                 break;
@@ -464,16 +456,11 @@ static void dispatch_command(int index, const char *line) {
             send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: JOIN_ROOM|room_id");
             return;
         }
-        if (session->current_room_id != -1) {
-            send_error(session->socket_fd, ERR_ALREADY_IN_ROOM, "Already in a room");
+        StatusCode st = room_join(session, room_id);
+        if (st != STATUS_SUCCESS) {
+            send_error(session->socket_fd, st, "Unable to join room");
             return;
         }
-        if (auction_get_room(room_id) == NULL) {
-            send_error(session->socket_fd, ERR_ROOM_NOT_FOUND, "Room not found");
-            return;
-        }
-
-        session->current_room_id = room_id;
         log_activity(session->ip_addr, session->username, "JOIN_ROOM", "SUCCESS");
 
         snprintf(response, sizeof(response), "%s|%d|Joined room %d%s",
@@ -497,7 +484,7 @@ static void dispatch_command(int index, const char *line) {
         }
 
         int old_room = session->current_room_id;
-        session->current_room_id = -1;
+        room_leave(session);
         log_activity(session->ip_addr, session->username, "LEAVE_ROOM", "SUCCESS");
 
         snprintf(response, sizeof(response), "%s|%d|Left room %d%s",
@@ -848,6 +835,7 @@ int main(int argc, char *argv[]) {
     }
 
     init_sessions();
+    room_manager_init();
     auction_init();
 
     printf("=== Online Auction Server listening on port %d (fast_timer=%s) ===\n",
