@@ -35,10 +35,13 @@ ProtocolParseStatus protocol_parse(char *line, ProtocolMessage *message) {
             if (*field == '\0' || message->arg_count >= MAX_ARGS) {
                 return PROTOCOL_PARSE_BAD_REQUEST;
             }
-            message->args[message->arg_count++] = field;
             separator = strchr(field, FIELD_SEPARATOR_CHAR);
+            if (separator != NULL) {
+                if (separator == field) return PROTOCOL_PARSE_BAD_REQUEST;
+                *separator = '\0';
+            }
+            message->args[message->arg_count++] = field;
             if (separator == NULL) break;
-            *separator = '\0';
             field = separator + 1;
         }
     }
