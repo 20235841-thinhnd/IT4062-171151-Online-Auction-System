@@ -11,7 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define CLIENT_RECV_BUFFER_SIZE 8192
+#define CLIENT_RECV_BUFFER_SIZE 16384
 
 static int connect_to_server(const char *host, const char *port) {
     struct addrinfo hints;
@@ -129,12 +129,14 @@ int main(int argc, char *argv[]) {
     size_t recv_used = 0;
     char input[MAX_LINE_LENGTH];
     bool running = true;
+    bool reading_input = true;
+    setvbuf(stdin, NULL, _IONBF, 0);
 
     while (running) {
         fd_set read_fds;
         FD_ZERO(&read_fds);
         FD_SET(socket_fd, &read_fds);
-        FD_SET(STDIN_FILENO, &read_fds);
+        if (reading_input) FD_SET(STDIN_FILENO, &read_fds);
         int max_fd = socket_fd > STDIN_FILENO ? socket_fd : STDIN_FILENO;
 
         int ready = select(max_fd + 1, &read_fds, NULL, NULL, NULL);
@@ -167,9 +169,10 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        if (running && FD_ISSET(STDIN_FILENO, &read_fds)) {
+        if (running && reading_input && FD_ISSET(STDIN_FILENO, &read_fds)) {
             if (fgets(input, sizeof(input), stdin) == NULL) {
-                running = false;
+                reading_input = false;
+                shutdown(socket_fd, SHUT_WR);
                 continue;
             }
 
@@ -190,6 +193,15 @@ int main(int argc, char *argv[]) {
             while (length > 0 && (input[length - 1] == '\n' || input[length - 1] == '\r')) {
                 input[--length] = '\0';
             }
+            if (strcmp(input, "HELP") == 0 || strcmp(input, "/help") == 0) {
+                puts("REGISTER|user|pass  LOGIN|user|pass  LOGOUT  PING  QUIT");
+                puts("CREATE_ROOM|name  LIST_ROOMS  JOIN_ROOM|room  LEAVE_ROOM");
+                puts("ADD_ITEM|room|name|start|buy[|desc]  DEL_ITEM|room|item  LIST_ITEMS|room");
+                puts("GET_ITEM|room|item[|TIME]");
+                puts("START_AUCTION|room  BID|room|item|amount  BUY_NOW|room|item");
+                fflush(stdout);
+                continue;
+            }
             if (length == 0) {
                 printf("> ");
                 fflush(stdout);
@@ -203,10 +215,12 @@ int main(int argc, char *argv[]) {
             input[length++] = '\r';
             input[length++] = '\n';
 
+            input[length] = '\0';
             if (send_all(socket_fd, input, length) != 0) {
                 running = false;
             } else if (strcmp(input, "QUIT\r\n") == 0) {
                 /* The server replies and then closes the socket. */
+                reading_input = false;
                 printf("Disconnecting...\n");
             } else {
                 printf("> ");

@@ -237,7 +237,7 @@ static void accept_new_client(int listener_fd) {
 /**
  * Bộ điều phối (Router) xử lý từng câu lệnh hoàn chỉnh đã tách bỏ \r\n
  */
-static void dispatch_command(int index, const char *line) {
+static void dispatch_command(int index, const char *line, bool fast_timer) {
     ClientSession *session = &g_sessions[index];
     char response[8192];
     char notify_msg[MAX_LINE_LENGTH];
@@ -545,8 +545,9 @@ static void dispatch_command(int index, const char *line) {
 
     if (strcmp(cmd, CMD_GET_ITEM) == 0) {
         int room_id, item_id;
-        if (!parse_int(fields[1], &room_id) || !parse_int(fields[2], &item_id)) {
-            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: GET_ITEM|room_id|item_id");
+        if (!parse_int(fields[1], &room_id) || !parse_int(fields[2], &item_id) ||
+            (argc == 4 && strcmp(fields[3], "TIME") != 0)) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: GET_ITEM|room_id|item_id[|TIME]");
             return;
         }
         AuctionItem item;
@@ -556,11 +557,23 @@ static void dispatch_command(int index, const char *line) {
             send_error(session->socket_fd, st, "Failed to get item");
             return;
         }
-        snprintf(response, sizeof(response), "%s|%d|%d|%s|%ld|%ld|%ld|%s|%s|%s%s",
+        // Optional snapshot: seconds until close and number of warnings already sent.
+        char timing[64] = "";
+        if (argc == 4) {
+            int interval = fast_timer ? FAST_WARN_INTERVAL : DEFAULT_WARN_INTERVAL;
+            int wait = fast_timer ? FAST_BID_TIMEOUT_SEC : DEFAULT_BID_TIMEOUT_SEC;
+            time_t base = item.warning_count ? item.last_warning_time : item.last_bid_time + wait;
+            time_t end = base + (MAX_WARNING_COUNT - item.warning_count) * interval
+                              + (item.warning_count ? interval : 0);
+            time_t now = time(NULL);
+            long remaining = item.status == ITEM_ACTIVE && end > now ? (long)(end - now) : 0;
+            snprintf(timing, sizeof(timing), "|%ld|%d", remaining, item.warning_count);
+        }
+        snprintf(response, sizeof(response), "%s|%d|%d|%s|%ld|%ld|%ld|%s|%s|%s%s%s",
                  RESP_OK, st, item.item_id, item.name, item.start_price, item.current_price,
                  item.buy_now_price, auction_item_status_str(item.status),
                  item.highest_bidder[0] ? item.highest_bidder : "NONE",
-                 item.description, PROTOCOL_DELIMITER);
+                 item.description, timing, PROTOCOL_DELIMITER);
         send_raw(session->socket_fd, response);
         return;
     }
@@ -696,7 +709,7 @@ static void dispatch_command(int index, const char *line) {
 
 }
 
-static void handle_client_io(int index) {
+static void handle_client_io(int index, bool fast_timer) {
     ClientSession *session = &g_sessions[index];
     char recv_tmp[1024];
 
@@ -730,7 +743,7 @@ static void handle_client_io(int index) {
         StreamStatus pop_st = stream_pop_line(session, line, sizeof(line));
         if (pop_st == STREAM_OK) {
             session->last_active_at = time(NULL);
-            dispatch_command(index, line);
+            dispatch_command(index, line, fast_timer);
         } else if (pop_st == STREAM_NEED_MORE_DATA) {
             break;
         } else if (pop_st == STREAM_LINE_TOO_LONG) {
@@ -885,7 +898,7 @@ int main(int argc, char *argv[]) {
             for (int i = 0; i < MAX_CLIENTS; i++) {
                 int fd = g_sessions[i].socket_fd;
                 if (fd >= 0 && FD_ISSET(fd, &readfds)) {
-                    handle_client_io(i);
+                    handle_client_io(i, fast_timer);
                 }
             }
         }

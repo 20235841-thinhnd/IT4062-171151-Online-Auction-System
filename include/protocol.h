@@ -46,7 +46,7 @@
 // Quản lý vật phẩm đấu giá
 #define CMD_ADD_ITEM            "ADD_ITEM"      // ADD_ITEM|room_id|name|start_price|buy_now_price|desc\r\n
 #define CMD_DEL_ITEM            "DEL_ITEM"      // DEL_ITEM|room_id|item_id\r\n
-#define CMD_GET_ITEM            "GET_ITEM"      // GET_ITEM|room_id|item_id
+#define CMD_GET_ITEM            "GET_ITEM"      // GET_ITEM|room_id|item_id[|TIME]
 #define CMD_LIST_ITEMS          "LIST_ITEMS"    // LIST_ITEMS|room_id\r\n
 #define CMD_START_AUCTION       "START_AUCTION" // START_AUCTION|room_id\r\n
 
