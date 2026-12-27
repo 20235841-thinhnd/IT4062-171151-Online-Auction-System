@@ -99,6 +99,7 @@ bool auth_is_user_online(const ClientSession sessions[], int max_clients, const 
 }
 
 StatusCode auth_register(const char *username, const char *password) {
+    if (username && strpbrk(username, ":;")) return ERR_BAD_REQUEST;
     if (!is_valid_credential(username, MAX_USERNAME_LEN) ||
         !is_valid_credential(password, MAX_PASSWORD_LEN)) {
         return ERR_BAD_REQUEST;
@@ -120,9 +121,8 @@ StatusCode auth_register(const char *username, const char *password) {
         return ERR_INTERNAL_ERROR;
     }
 
-    fprintf(fp, "%s|%s\n", username, password);
-    fflush(fp);
-    fclose(fp);
+    int written = fprintf(fp, "%s|%s\n", username, password);
+    if (fclose(fp) != 0 || written < 0) return ERR_INTERNAL_ERROR;
 
     return STATUS_CREATED;
 }
@@ -141,6 +141,7 @@ StatusCode auth_login(ClientSession *session,
         return ERR_ALREADY_LOGGED_IN;
     }
 
+    if (username && strpbrk(username, ":;")) return ERR_BAD_REQUEST;
     if (!is_valid_credential(username, MAX_USERNAME_LEN) ||
         !is_valid_credential(password, MAX_PASSWORD_LEN)) {
         return ERR_INVALID_CREDENTIALS;

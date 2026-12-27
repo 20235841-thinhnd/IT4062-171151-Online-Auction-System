@@ -1,3 +1,4 @@
+#include "protocol_parser.h"
 #include "protocol.h"
 #include "stream_buffer.h"
 #include "logger.h"
@@ -25,7 +26,7 @@ static volatile sig_atomic_t g_running = 1;
 /* Mảng quản lý toàn bộ phiên kết nối của các Client */
 static ClientSession g_sessions[MAX_CLIENTS];
 
-/* Bộ đếm cấp phát room_id tự động */
+_Static_assert(ROOM_MAX_ROOMS == MAX_ROOMS, "Room capacities must match");
 
 static void handle_signal(int sig) {
     (void)sig;
@@ -59,8 +60,11 @@ static void send_raw(int socket_fd, const char *msg) {
     size_t total_len = strlen(msg);
     size_t sent = 0;
     while (sent < total_len) {
-        ssize_t n = send(socket_fd, msg + sent, total_len - sent, 0);
+        ssize_t n = send(socket_fd, msg + sent, total_len - sent, MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
+            // A stalled peer must not block the auction clock or receive a broken frame.
+            shutdown(socket_fd, SHUT_RDWR);
             break;
         }
         sent += (size_t)n;
@@ -99,29 +103,7 @@ static void send_error(int socket_fd, StatusCode code, const char *message) {
 }
 
 /**
- * Tách chuỗi lệnh theo ký tự '|' thành mảng con trỏ fields[]
- */
-static int split_fields(char *str, char *fields[], int max_fields) {
-    if (str == NULL || fields == NULL || max_fields <= 0) {
-        return 0;
-    }
-
-    int count = 0;
-    char *cursor = str;
-    while (count < max_fields) {
-        fields[count++] = cursor;
-        char *sep = strchr(cursor, FIELD_SEPARATOR_CHAR);
-        if (sep == NULL) {
-            break;
-        }
-        *sep = '\0';
-        cursor = sep + 1;
-    }
-    return count;
-}
-
-/**
- * Chuyển đổi chuỗi sang số nguyên int an toàn
+ * Đọc số nguyên và kiểm tra giới hạn kiểu int.
  */
 static bool parse_int(const char *str, int *out_val) {
     if (str == NULL || str[0] == '\0' || out_val == NULL) {
@@ -223,7 +205,7 @@ static void accept_new_client(int listener_fd) {
         }
     }
 
-    if (free_idx == -1) {
+    if (free_idx == -1 || new_fd >= FD_SETSIZE) {
         send_error(new_fd, ERR_SERVER_FULL, "Server is full");
         log_activity(ip_str, "GUEST", "CONNECT", "ERR_SERVER_FULL");
         close(new_fd);
@@ -257,24 +239,24 @@ static void accept_new_client(int listener_fd) {
  */
 static void dispatch_command(int index, const char *line) {
     ClientSession *session = &g_sessions[index];
-    char response[MAX_LINE_LENGTH];
+    char response[8192];
     char notify_msg[MAX_LINE_LENGTH];
 
-    if (line[0] == '\0') {
-        return;
-    }
-
     char line_copy[MAX_LINE_LENGTH];
-    strncpy(line_copy, line, sizeof(line_copy) - 1);
-    line_copy[sizeof(line_copy) - 1] = '\0';
-
-    char *fields[MAX_ARGS] = {0};
-    int argc = split_fields(line_copy, fields, MAX_ARGS);
-    if (argc <= 0) {
+    strcpy(line_copy, line);  // bounded by stream_pop_line
+    ProtocolMessage parsed;
+    ProtocolParseStatus result = protocol_parse(line_copy, &parsed);
+    if (result != PROTOCOL_PARSE_OK) {
+        bool unknown = result == PROTOCOL_PARSE_UNKNOWN_COMMAND;
+        log_activity(session->ip_addr, session->username, "PARSE", unknown ? "UNKNOWN" : "INVALID");
+        send_error(session->socket_fd, unknown ? ERR_UNKNOWN_COMMAND : ERR_BAD_REQUEST,
+                   unknown ? "Unknown command" : "Invalid command syntax");
         return;
     }
-
-    const char *cmd = fields[0];
+    const char *cmd = parsed.command;
+    int argc = (int)parsed.arg_count + 1;
+    char *fields[MAX_ARGS + 1] = {parsed.command};
+    for (int i = 1; i < argc; i++) fields[i] = parsed.args[i - 1];
 
     /* ---------------------------------------------------------------------
      * 1. TIỆN ÍCH KẾT NỐI: PING / QUIT
@@ -404,7 +386,7 @@ static void dispatch_command(int index, const char *line) {
             return;
         }
 
-        char rooms_buf[MAX_LINE_LENGTH - 32] = {0};
+        char rooms_buf[sizeof(response) - 32] = {0};
         size_t offset = 0;
         int found_rooms = 0;
         bool response_too_large = false;
@@ -561,6 +543,28 @@ static void dispatch_command(int index, const char *line) {
         return;
     }
 
+    if (strcmp(cmd, CMD_GET_ITEM) == 0) {
+        int room_id, item_id;
+        if (!parse_int(fields[1], &room_id) || !parse_int(fields[2], &item_id)) {
+            send_error(session->socket_fd, ERR_BAD_REQUEST, "Usage: GET_ITEM|room_id|item_id");
+            return;
+        }
+        AuctionItem item;
+        StatusCode st = auction_get_item(session, room_id, item_id, &item);
+        log_activity(session->ip_addr, session->username, cmd, st == STATUS_SUCCESS ? "SUCCESS" : "ERR");
+        if (st != STATUS_SUCCESS) {
+            send_error(session->socket_fd, st, "Failed to get item");
+            return;
+        }
+        snprintf(response, sizeof(response), "%s|%d|%d|%s|%ld|%ld|%ld|%s|%s|%s%s",
+                 RESP_OK, st, item.item_id, item.name, item.start_price, item.current_price,
+                 item.buy_now_price, auction_item_status_str(item.status),
+                 item.highest_bidder[0] ? item.highest_bidder : "NONE",
+                 item.description, PROTOCOL_DELIMITER);
+        send_raw(session->socket_fd, response);
+        return;
+    }
+
     if (strcmp(cmd, CMD_LIST_ITEMS) == 0) {
         int room_id = 0;
         if (argc != 2 || !parse_int(fields[1], &room_id)) {
@@ -568,8 +572,9 @@ static void dispatch_command(int index, const char *line) {
             return;
         }
 
-        char items_buf[MAX_LINE_LENGTH - 32];
+        char items_buf[sizeof(response) - 32];
         StatusCode st = auction_list_items(session, room_id, items_buf, sizeof(items_buf));
+        log_activity(session->ip_addr, session->username, cmd, st == STATUS_SUCCESS ? "SUCCESS" : "ERR");
         if (st == STATUS_SUCCESS) {
             snprintf(response, sizeof(response), "%s|%d|%s%s",
                      RESP_OK, STATUS_SUCCESS, items_buf, PROTOCOL_DELIMITER);
@@ -627,8 +632,12 @@ static void dispatch_command(int index, const char *line) {
 
         AuctionItem updated;
         StatusCode st = auction_bid(session, room_id, item_id, amount, &updated);
+        char details[128];
+        snprintf(details, sizeof(details), "%s code=%d room=%d item=%d price=%ld",
+                 st == STATUS_SUCCESS ? "SUCCESS" : "ERR", st, room_id, item_id,
+                 amount);
+        log_activity(session->ip_addr, session->username, cmd, details);
         if (st == STATUS_SUCCESS) {
-            log_activity(session->ip_addr, session->username, "BID", "SUCCESS");
             snprintf(response, sizeof(response), "%s|%d|%d|%ld|Bid accepted%s",
                      RESP_OK, STATUS_SUCCESS, updated.item_id, updated.current_price,
                      PROTOCOL_DELIMITER);
@@ -639,9 +648,6 @@ static void dispatch_command(int index, const char *line) {
                      session->username, updated.current_price, PROTOCOL_DELIMITER);
             broadcast_to_room(room_id, notify_msg, -1);
         } else {
-            log_activity(session->ip_addr,
-                         session->is_authenticated ? session->username : "GUEST",
-                         "BID", "ERR");
             send_error(session->socket_fd, st, "Bid rejected");
         }
         return;
@@ -660,8 +666,12 @@ static void dispatch_command(int index, const char *line) {
         bool has_next = false;
         StatusCode st = auction_buy_now(session, room_id, item_id, &sold, &next_item, &has_next);
 
+        char details[128];
+        snprintf(details, sizeof(details), "%s code=%d room=%d item=%d price=%ld",
+                 st == STATUS_SUCCESS ? "SUCCESS" : "ERR", st, room_id, item_id,
+                 st == STATUS_SUCCESS ? sold.current_price : 0L);
+        log_activity(session->ip_addr, session->username, cmd, details);
         if (st == STATUS_SUCCESS) {
-            log_activity(session->ip_addr, session->username, "BUY_NOW", "SUCCESS");
             snprintf(response, sizeof(response), "%s|%d|%d|%ld|Bought now successfully%s",
                      RESP_OK, STATUS_SUCCESS, sold.item_id, sold.current_price, PROTOCOL_DELIMITER);
             send_raw(session->socket_fd, response);
@@ -679,30 +689,13 @@ static void dispatch_command(int index, const char *line) {
                 broadcast_to_room(room_id, notify_msg, -1);
             }
         } else {
-            log_activity(session->ip_addr,
-                         session->is_authenticated ? session->username : "GUEST",
-                         "BUY_NOW", "ERR");
             send_error(session->socket_fd, st, "Buy now rejected");
         }
         return;
     }
 
-    /* ---------------------------------------------------------------------
-     * 6. LỆNH KHÔNG HỢP LỆ
-     * --------------------------------------------------------------------- */
-    log_activity(session->ip_addr,
-                 session->is_authenticated ? session->username : "GUEST",
-                 line,
-                 "ERR_UNKNOWN_COMMAND");
-
-    snprintf(response, sizeof(response), "%s|%d|Unknown command: %s%s",
-             RESP_ERR, ERR_UNKNOWN_COMMAND, cmd, PROTOCOL_DELIMITER);
-    send_raw(session->socket_fd, response);
 }
 
-/**
- * Đọc dữ liệu từ socket của một client, đẩy vào stream_buffer và tách từng dòng lệnh
- */
 static void handle_client_io(int index) {
     ClientSession *session = &g_sessions[index];
     char recv_tmp[1024];
@@ -720,6 +713,11 @@ static void handle_client_io(int index) {
         return;
     }
 
+    if (memchr(recv_tmp, 0, (size_t)bytes_read)) {
+        send_error(session->socket_fd, ERR_BAD_REQUEST, "Binary input");
+        disconnect_client(index, "INVALID_INPUT");
+        return;
+    }
     StreamStatus push_st = stream_push(session, recv_tmp, (size_t)bytes_read);
     if (push_st == STREAM_BUFFER_OVERFLOW) {
         send_error(session->socket_fd, ERR_LINE_TOO_LONG, "Receive buffer overflow");
@@ -768,13 +766,17 @@ static void on_timer_tick(bool fast_timer) {
             broadcast_to_room(ev->room_id, notify_msg, -1);
 
             log_activity("SYSTEM", leader, "COUNTDOWN", "NOTIFY_SENT");
-        } else if (ev->type == TIMER_EVENT_ITEM_SOLD) {
+        } else if (ev->type == TIMER_EVENT_ITEM_SOLD || ev->type == TIMER_EVENT_ITEM_UNSOLD) {
+            const char *event = ev->type == TIMER_EVENT_ITEM_SOLD ? EVENT_ITEM_SOLD : EVENT_ITEM_UNSOLD;
             snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%d|%s|%ld|TIMEOUT%s",
-                     RESP_NOTIFY, EVENT_ITEM_SOLD, ev->item.item_id,
+                     RESP_NOTIFY, event, ev->item.item_id,
                      leader, ev->item.current_price, PROTOCOL_DELIMITER);
             broadcast_to_room(ev->room_id, notify_msg, -1);
 
-            log_activity("SYSTEM", leader, "ITEM_SOLD", "TIMEOUT");
+            char details[128];
+            snprintf(details, sizeof(details), "TIMEOUT room=%d item=%d price=%ld",
+                     ev->room_id, ev->item.item_id, ev->item.current_price);
+            log_activity("SYSTEM", leader, event, details);
 
             if (ev->has_next_item) {
                 snprintf(notify_msg, sizeof(notify_msg), "%s|%s|%d|%s|%ld|%ld|%s%s",
@@ -808,6 +810,10 @@ int main(int argc, char *argv[]) {
     signal(SIGTERM, handle_signal);
 
     int listener_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener_fd >= FD_SETSIZE) {
+        close(listener_fd);
+        return EXIT_FAILURE;
+    }
     if (listener_fd < 0) {
         perror("socket() failed");
         return EXIT_FAILURE;

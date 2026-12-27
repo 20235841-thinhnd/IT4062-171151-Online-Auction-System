@@ -46,6 +46,7 @@
 // Quản lý vật phẩm đấu giá
 #define CMD_ADD_ITEM            "ADD_ITEM"      // ADD_ITEM|room_id|name|start_price|buy_now_price|desc\r\n
 #define CMD_DEL_ITEM            "DEL_ITEM"      // DEL_ITEM|room_id|item_id\r\n
+#define CMD_GET_ITEM            "GET_ITEM"      // GET_ITEM|room_id|item_id
 #define CMD_LIST_ITEMS          "LIST_ITEMS"    // LIST_ITEMS|room_id\r\n
 #define CMD_START_AUCTION       "START_AUCTION" // START_AUCTION|room_id\r\n
 
@@ -69,6 +70,7 @@
 #define EVENT_NEW_ITEM          "NEW_ITEM"      // NOTIFY|NEW_ITEM|item_id|name|start_price|buy_now_price|desc\r\n
 #define EVENT_NEW_BID           "NEW_BID"       // NOTIFY|NEW_BID|item_id|username|new_price\r\n
 #define EVENT_COUNTDOWN         "COUNTDOWN"     // NOTIFY|COUNTDOWN|attempt|item_id|current_price|leader\r\n
+#define EVENT_ITEM_UNSOLD       "ITEM_UNSOLD"   // NOTIFY|ITEM_UNSOLD|id|NONE|price|TIMEOUT
 #define EVENT_ITEM_SOLD         "ITEM_SOLD"     // NOTIFY|ITEM_SOLD|item_id|winner|final_price|reason\r\n
 #define EVENT_ROOM_CLOSED       "ROOM_CLOSED"   // NOTIFY|ROOM_CLOSED|room_id\r\n
 

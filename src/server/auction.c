@@ -20,7 +20,7 @@ StatusCode auction_register_room(int room_id, const char *room_name, const char 
         return ERR_BAD_REQUEST;
     }
 
-    if (auction_get_room(room_id) != NULL) {
+    if (strlen(room_name) >= MAX_ROOM_NAME_LEN || strpbrk(room_name, ":;|\r\n") || auction_get_room(room_id) != NULL) {
         return ERR_BAD_REQUEST;
     }
 
@@ -30,10 +30,11 @@ StatusCode auction_register_room(int room_id, const char *room_name, const char 
             free_idx = i;
             break;
         }
+        if (strcmp(g_rooms[i].name, room_name) == 0) return ERR_ROOM_ALREADY_EXISTS;
     }
 
     if (free_idx == -1) {
-        return ERR_INTERNAL_ERROR;
+        return ERR_ROOM_LIMIT;
     }
 
     AuctionRoom *room = &g_rooms[free_idx];
@@ -82,6 +83,8 @@ const char *auction_item_status_str(ItemStatus status) {
             return "PENDING";
         case ITEM_ACTIVE:
             return "ACTIVE";
+        case ITEM_UNSOLD:
+            return "UNSOLD";
         case ITEM_SOLD:
             return "SOLD";
         default:
@@ -160,7 +163,7 @@ StatusCode auction_add_item(const ClientSession *session,
         return ERR_FORBIDDEN;
     }
 
-    if (!is_safe_protocol_text(name, MAX_ITEM_NAME_LEN, false) ||
+    if (!is_safe_protocol_text(name, MAX_ITEM_NAME_LEN, false) || strchr(name, ':') ||
         !is_safe_protocol_text(description, MAX_ITEM_DESC_LEN, true)) {
         return ERR_BAD_REQUEST;
     }
@@ -249,6 +252,22 @@ StatusCode auction_del_item(const ClientSession *session, int room_id, int item_
     memset(&room->items[room->item_count], 0, sizeof(AuctionItem));
 
     return STATUS_SUCCESS;
+}
+
+StatusCode auction_get_item(const ClientSession *session, int room_id, int item_id,
+                            AuctionItem *out) {
+    if (!session || !session->is_authenticated) return ERR_UNAUTHORIZED;
+    if (!out) return ERR_BAD_REQUEST;
+    const AuctionRoom *room = auction_get_room(room_id);
+    if (!room) return ERR_ROOM_NOT_FOUND;
+    if (session->current_room_id != room_id) return ERR_NOT_IN_ROOM;
+    for (int i = 0; i < room->item_count; ++i) {
+        if (room->items[i].item_id == item_id) {
+            *out = room->items[i];
+            return STATUS_SUCCESS;
+        }
+    }
+    return ERR_ITEM_NOT_FOUND;
 }
 
 StatusCode auction_list_items(const ClientSession *session,
@@ -377,9 +396,11 @@ StatusCode auction_bid(const ClientSession *session,
         return ERR_BID_SELF_LEADING;
     }
 
-    if (amount < active->current_price + MIN_BID_INCREMENT) {
+    if (amount <= active->current_price || amount - active->current_price < MIN_BID_INCREMENT) {
         return ERR_BID_TOO_LOW;
     }
+
+    if (amount >= active->buy_now_price) return ERR_INVALID_PRICE;
 
     // Cập nhật giá mới, người dẫn đầu và reset đồng hồ đếm ngược
     active->current_price = amount;
@@ -509,11 +530,12 @@ int auction_check_timers_at(time_t now,
         } else {
             // Đã phát đủ 3 lần cảnh báo -> Sau thêm 1 khoảng warn_interval thì tự động chốt đơn
             if ((now - active->last_warning_time) >= warn_interval) {
-                active->status = ITEM_SOLD;
+                bool sold = active->highest_bidder[0] != '\0';
+                active->status = sold ? ITEM_SOLD : ITEM_UNSOLD;
 
                 AuctionTimerEvent *ev = &out_events[event_count++];
                 memset(ev, 0, sizeof(AuctionTimerEvent));
-                ev->type = TIMER_EVENT_ITEM_SOLD;
+                ev->type = sold ? TIMER_EVENT_ITEM_SOLD : TIMER_EVENT_ITEM_UNSOLD;
                 ev->room_id = g_rooms[i].room_id;
                 ev->warning_attempt = active->warning_count;
                 ev->item = *active;
