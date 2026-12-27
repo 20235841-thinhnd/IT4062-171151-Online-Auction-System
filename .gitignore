@@ -1,5 +1,35 @@
+# Compiled binaries and build output
+/bin/
+/build/
+*.o
+*.obj
+*.exe
+a.out
+
+# Coverage reports
+/coverage/
 *.gcno
 *.gcda
 *.gcov
 *.info
-coverage/
+
+# Local runtime data and logs
+/data/users.txt
+/data/users.txt.*
+/data/test_users.txt
+/logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Editor settings and temporary backups
+/.vscode/
+*.save
+*.swp
+*~
+
+# Local planning document
+/Thực hành lập trình mạng - Online Auction System.pdf
