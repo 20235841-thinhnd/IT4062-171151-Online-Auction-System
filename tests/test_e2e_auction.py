@@ -217,10 +217,10 @@ def run_e2e_tests():
 
         # Kiểm tra luật tố giá (+10.000đ, chặn chủ phòng) & nhận broadcast NEW_BID
         owner.send_cmd("BID|1|1|21000000")
-        owner.expect_response("ERR|4031|")
+        owner.expect_response("ERR|4094|")
 
         bidder1.send_cmd("BID|1|1|20005000")
-        bidder1.expect_response("ERR|4002|")
+        bidder1.expect_response("ERR|4092|")
 
         bidder1.send_cmd("BID|1|1|20500000")
         bidder1.expect_response("OK|200|1|20500000|")
@@ -253,6 +253,28 @@ def run_e2e_tests():
         for c in clients:
             c.wait_for_notification("ITEM_SOLD|2|e2e_bidder1|25000000|BUY_NOW", timeout=5.0)
         print("[10/10] Mua ngay (BUY_NOW) vật phẩm #2 và đồng bộ kết quả thành công.")
+
+        # Item 3 was removed. A late joiner can still fetch item 4's description.
+        bidder2.send_cmd("LEAVE_ROOM")
+        bidder2.expect_response("OK|200|")
+        owner.send_cmd("ADD_ITEM|1|Book|100000|500000|Edition 2")
+        owner.expect_response("OK|201|4|")
+        owner.send_cmd("ADD_ITEM|1|Watch|200000|600000|")
+        owner.expect_response("OK|201|5|")
+        owner.send_cmd("START_AUCTION|1")
+        owner.expect_response("OK|200|4|")
+        bidder2.send_cmd("GET_ITEM|1|4")
+        bidder2.expect_response("ERR|4032|")
+        bidder2.send_cmd("JOIN_ROOM|1")
+        bidder2.expect_response("OK|200|")
+        bidder2.send_cmd("GET_ITEM|1|4")
+        bidder2.expect_response("OK|200|4|Book|100000|100000|500000|ACTIVE|NONE|Edition 2")
+        for c in clients:
+            c.wait_for_notification("ITEM_UNSOLD|4|NONE|100000|TIMEOUT", timeout=26)
+            c.wait_for_notification("NEW_ITEM|5|Watch|200000|600000", timeout=5)
+        bidder2.send_cmd("GET_ITEM|1|4")
+        bidder2.expect_response("OK|200|4|Book|100000|100000|500000|UNSOLD|NONE|Edition 2")
+        print("GET_ITEM, ITEM_UNSOLD and FIFO advance OK")
 
         # Đăng xuất & thoát sạch sẽ
         for c in clients:

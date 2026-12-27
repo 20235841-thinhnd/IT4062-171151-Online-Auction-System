@@ -15,7 +15,7 @@ StatusCode room_create(const char *owner, const char *name, int *room_id) {
     if (owner == NULL || owner[0] == '\0' || name == NULL || name[0] == '\0' || room_id == NULL)
         return ERR_BAD_REQUEST;
     size_t len = strlen(name);
-    if (len >= MAX_ROOM_NAME_LEN || strchr(name, FIELD_SEPARATOR_CHAR) || strchr(name, ';') ||
+    if (len >= MAX_ROOM_NAME_LEN || strchr(name, FIELD_SEPARATOR_CHAR) || strpbrk(name, ":;") ||
         strchr(name, '\r') || strchr(name, '\n')) return ERR_BAD_REQUEST;
 
     int free_slot = -1;

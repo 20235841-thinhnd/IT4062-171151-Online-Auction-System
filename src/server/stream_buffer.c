@@ -19,7 +19,7 @@ StreamStatus stream_push(ClientSession *session, const char *data, size_t len) {
     }
 
     // Kiểm tra xem bộ đệm còn đủ chỗ chứa thêm len byte hay không
-    if (session->recv_len + len > RECV_BUFFER_SIZE) {
+    if (len > RECV_BUFFER_SIZE - session->recv_len) {
         return STREAM_BUFFER_OVERFLOW;
     }
 
@@ -53,7 +53,9 @@ StreamStatus stream_pop_line(ClientSession *session, char *out_line, size_t out_
     // Chưa tìm thấy "\r\n" -> Gói tin bị phân mảnh, chờ lần recv() sau
     if (delim_pos == session->recv_len) {
         // Nếu buffer đã đầy hoặc vượt MAX_LINE_LENGTH mà vẫn chưa có "\r\n" -> Lỗi dòng quá dài
-        if (session->recv_len >= out_size || session->recv_len >= RECV_BUFFER_SIZE) {
+        size_t content = session->recv_len;
+        if (session->recv_buffer[content - 1] == '\r') content--;
+        if (content >= out_size || session->recv_len >= RECV_BUFFER_SIZE) {
             return STREAM_LINE_TOO_LONG;
         }
         return STREAM_NEED_MORE_DATA;

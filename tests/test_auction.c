@@ -216,6 +216,8 @@ void test_bid_rules_and_min_increment(void) {
     TEST_ASSERT_EQUAL(ERR_BID_TOO_LOW, auction_bid(&bidder1, 1, 1, 100000, &updated));
     TEST_ASSERT_EQUAL(ERR_BID_TOO_LOW, auction_bid(&bidder1, 1, 1, 109999, &updated));
 
+    TEST_ASSERT_EQUAL(ERR_INVALID_PRICE, auction_bid(&bidder1, 1, 1, 500000, &updated));
+
     // Tố đúng bằng current_price + 10.000đ (110.000đ) -> Thành công
     TEST_ASSERT_EQUAL(STATUS_SUCCESS, auction_bid(&bidder1, 1, 1, 110000, &updated));
     TEST_ASSERT_EQUAL(110000, updated.current_price);
@@ -331,7 +333,9 @@ void test_countdown_timer_three_warnings_and_auto_close(void) {
     TEST_ASSERT_EQUAL(3, events[0].warning_attempt);
 
     TEST_ASSERT_EQUAL(1, auction_check_timers_at(t1 + 19, true, events, MAX_ROOMS));
-    TEST_ASSERT_EQUAL(TIMER_EVENT_ITEM_SOLD, events[0].type);
+    TEST_ASSERT_EQUAL(TIMER_EVENT_ITEM_UNSOLD, events[0].type);
+    TEST_ASSERT_EQUAL(ITEM_UNSOLD, events[0].item.status);
+    TEST_ASSERT_EQUAL_STRING("UNSOLD", auction_item_status_str(events[0].item.status));
     TEST_ASSERT_FALSE(events[0].has_next_item);
 }
 
@@ -374,11 +378,13 @@ void test_capacity_limits_and_timer_boundaries(void) {
     TEST_ASSERT_EQUAL(ERR_INTERNAL_ERROR,
                       auction_add_item(&owner, 1, "OverflowItem", 10000, 50000, "", NULL));
 
-    // Lấp đầy MAX_ROOMS (32 phòng, phòng 1 đã đăng ký sẵn) -> Phòng thứ 33 báo ERR_INTERNAL_ERROR
+    // Lấp đầy MAX_ROOMS (32 phòng, phòng 1 đã đăng ký sẵn) -> Phòng thứ 33 báo ERR_ROOM_LIMIT
     for (int r = 2; r <= MAX_ROOMS; r++) {
-        TEST_ASSERT_EQUAL(STATUS_CREATED, auction_register_room(r, "Room", "owner_x"));
+        char room_name[32];
+        snprintf(room_name, sizeof(room_name), "Room%d", r);
+        TEST_ASSERT_EQUAL(STATUS_CREATED, auction_register_room(r, room_name, "owner_x"));
     }
-    TEST_ASSERT_EQUAL(ERR_INTERNAL_ERROR,
+    TEST_ASSERT_EQUAL(ERR_ROOM_LIMIT,
                       auction_register_room(MAX_ROOMS + 1, "OverflowRoom", "owner_x"));
 
     // Kiểm tra giới hạn max_events = 1 khi nhiều phòng cùng hết hạn một lúc
@@ -392,8 +398,21 @@ void test_capacity_limits_and_timer_boundaries(void) {
     TEST_ASSERT_EQUAL(1, auction_check_timers_at(future, false, events, 1));
 }
 
+void test_item_details_require_membership(void) {
+    AuctionItem item;
+    TEST_ASSERT_EQUAL(STATUS_CREATED, auction_add_item(&owner, 1, "Book", 10000, 90000, "Edition 2", NULL));
+    TEST_ASSERT_EQUAL(ERR_UNAUTHORIZED, auction_get_item(&guest, 1, 1, &item));
+    TEST_ASSERT_EQUAL(ERR_BAD_REQUEST, auction_get_item(&owner, 1, 1, NULL));
+    TEST_ASSERT_EQUAL(ERR_ROOM_NOT_FOUND, auction_get_item(&owner, 99, 1, &item));
+    TEST_ASSERT_EQUAL(ERR_NOT_IN_ROOM, auction_get_item(&outsider, 1, 1, &item));
+    TEST_ASSERT_EQUAL(ERR_ITEM_NOT_FOUND, auction_get_item(&owner, 1, 2, &item));
+    TEST_ASSERT_EQUAL(STATUS_SUCCESS, auction_get_item(&bidder1, 1, 1, &item));
+    TEST_ASSERT_EQUAL_STRING("Edition 2", item.description);
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(test_item_details_require_membership);
     RUN_TEST(test_room_registration_and_lookup_helpers);
     RUN_TEST(test_add_item_success_and_authorization);
     RUN_TEST(test_add_item_validation_rules);

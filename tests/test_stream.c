@@ -128,6 +128,11 @@ void test_buffer_overflow(void) {
 void test_line_too_long_with_and_without_delimiter(void) {
     char small_out[16];
 
+    TEST_ASSERT_EQUAL(STREAM_OK, stream_push(&session, "123456789012345\r", 16));
+    TEST_ASSERT_EQUAL(STREAM_NEED_MORE_DATA, stream_pop_line(&session, small_out, sizeof(small_out)));
+    TEST_ASSERT_EQUAL(STREAM_OK, stream_push(&session, "\n", 1));
+    TEST_ASSERT_EQUAL(STREAM_OK, stream_pop_line(&session, small_out, sizeof(small_out)));
+
     // Trường hợp A: Dữ liệu nạp vào >= small_out nhưng chưa thấy \r\n
     TEST_ASSERT_EQUAL(STREAM_OK, stream_push(&session, "1234567890123456", 16));
     TEST_ASSERT_EQUAL(STREAM_LINE_TOO_LONG, stream_pop_line(&session, small_out, sizeof(small_out)));

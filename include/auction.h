@@ -19,6 +19,7 @@
 typedef enum {
     ITEM_PENDING = 0,   // Đang nằm trong hàng đợi, chưa lên sàn (có thể xóa)
     ITEM_ACTIVE  = 1,   // Đang được đấu giá trực tiếp trên sàn
+    ITEM_UNSOLD  = 3,   // Hết giờ nhưng không có lượt trả giá
     ITEM_SOLD    = 2    // Đã chốt bán thành công (không thể xóa hay trả giá)
 } ItemStatus;
 
@@ -59,6 +60,7 @@ typedef struct {
  */
 typedef enum {
     TIMER_EVENT_COUNTDOWN = 1,  // Phát cảnh báo đếm ngược lần 1, 2 hoặc 3 (EVENT_COUNTDOWN)
+    TIMER_EVENT_ITEM_UNSOLD = 3,
     TIMER_EVENT_ITEM_SOLD = 2   // Hết lần cảnh báo 3 -> Tự động chốt đơn (EVENT_ITEM_SOLD)
 } AuctionTimerEventType;
 
@@ -66,7 +68,7 @@ typedef enum {
  * Cấu trúc mô tả một sự kiện Timer để Server broadcast tới các thành viên trong phòng
  */
 typedef struct {
-    AuctionTimerEventType type; // Loại sự kiện (COUNTDOWN hoặc ITEM_SOLD)
+    AuctionTimerEventType type; // Loại sự kiện (COUNTDOWN, ITEM_SOLD hoặc ITEM_UNSOLD)
     int room_id;                // ID phòng phát sinh sự kiện
     int warning_attempt;        // Lần cảnh báo thứ mấy (1..3)
     AuctionItem item;           // Bản sao thông tin vật phẩm tại thời điểm phát sinh sự kiện
@@ -98,6 +100,9 @@ AuctionItem *auction_get_active_item(AuctionRoom *room);
  * Chuyển đổi mã trạng thái ItemStatus sang chuỗi dễ đọc ("PENDING", "ACTIVE", "SOLD")
  */
 const char *auction_item_status_str(ItemStatus status);
+
+StatusCode auction_get_item(const ClientSession *session, int room_id, int item_id,
+                            AuctionItem *out);
 
 /**
  * Đăng vật phẩm mới vào hàng đợi của phòng đấu giá (ADD_ITEM).
@@ -157,7 +162,7 @@ StatusCode auction_buy_now(const ClientSession *session,
  * - Chế độ thường: chờ 180s (DEFAULT_BID_TIMEOUT_SEC), cảnh báo 3 lần cách nhau 15s (DEFAULT_WARN_INTERVAL).
  * - Chế độ fast_timer: chờ 10s (FAST_BID_TIMEOUT_SEC), cảnh báo 3 lần cách nhau 3s (FAST_WARN_INTERVAL).
  * - Sau lần cảnh báo thứ 3 + 1 khoảng interval mà không có lượt tố mới:
- *   tự động chốt đơn (ITEM_SOLD) và đưa vật phẩm PENDING kế tiếp lên sàn.
+ *   kết thúc phiên (ITEM_SOLD hoặc ITEM_UNSOLD) và đưa vật phẩm PENDING kế tiếp lên sàn.
  *
  * @return Số lượng sự kiện AuctionTimerEvent được ghi vào mảng out_events.
  */
