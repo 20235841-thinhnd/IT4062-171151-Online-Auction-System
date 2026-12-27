@@ -72,8 +72,23 @@ static void test_too_many_arguments_and_overlong_line_are_rejected(void) {
     TEST_ASSERT_EQUAL(PROTOCOL_PARSE_BAD_REQUEST, protocol_parse(long_line, &message));
 }
 
+static void test_optional_description_and_item_lookup(void) {
+    char omitted[] = "ADD_ITEM|1|Book|10000|20000";
+    char trailing[] = "ADD_ITEM|1|Book|10000|20000|";
+    char lookup[] = "GET_ITEM|1|2";
+    char missing[] = "GET_ITEM|1";
+    char embedded[] = "CREATE_ROOM|name\nPING";
+    ProtocolMessage msg;
+    assert_parse_ok(omitted, CMD_ADD_ITEM, 4);
+    assert_parse_ok(trailing, CMD_ADD_ITEM, 4);
+    assert_parse_ok(lookup, CMD_GET_ITEM, 2);
+    TEST_ASSERT_EQUAL(PROTOCOL_PARSE_BAD_REQUEST, protocol_parse(missing, &msg));
+    TEST_ASSERT_EQUAL(PROTOCOL_PARSE_BAD_REQUEST, protocol_parse(embedded, &msg));
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(test_optional_description_and_item_lookup);
     RUN_TEST(test_commands_and_arguments_parse);
     RUN_TEST(test_parser_splits_fields_in_place);
     RUN_TEST(test_missing_or_extra_arguments_are_rejected);

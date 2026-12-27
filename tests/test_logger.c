@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 
 #define TEST_LOG_PATH       "logs/test_server.log"
-#define CUSTOM_TMP_LOG_PATH "/tmp/it4062_test_custom.log"
+#define CUSTOM_TMP_LOG_PATH "it4062_test_custom.log"
 
 /**
  * Hàm phụ trợ đọc dòng cuối cùng từ file log để kiểm tra nội dung
