@@ -1,4 +1,4 @@
-name: C Build, Unit Test & Coverage CI
+name: Auction tests and coverage
 
 on:
   push:
@@ -10,6 +10,7 @@ jobs:
   build-and-test:
     name: Build & Run Unit Tests (Ubuntu)
     runs-on: ubuntu-latest
+    timeout-minutes: 12
 
     steps:
       - name: 1. Checkout mã nguồn
@@ -18,15 +19,24 @@ jobs:
       - name: 2. Cài đặt công cụ biên dịch và đo Coverage (gcc, make, lcov)
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential lcov
+          sudo apt-get install -y build-essential lcov python3-tk xvfb xauth
 
       - name: 3. Biên dịch Server và Client CLI
         run: |
-          make all
+          make clean && make all
 
       - name: 4. Chạy Unit Test và Xuất báo cáo Coverage
         run: |
           make coverage
+
+      - name: Kiểm thử tích hợp, tải và giao diện
+        run: |
+          make e2e load
+          python3 tests/load_test.py --clients 100 --rounds 10
+          xvfb-run -a make gui-test
+
+      - name: ASan and UBSan
+        run: make sanitize
 
       - name: 5. Lưu trữ báo cáo Coverage HTML (Artifacts)
         if: always()
@@ -34,4 +44,4 @@ jobs:
         with:
           name: coverage-report-html
           path: coverage/html
-          if-no-files-found: ignore
+          if-no-files-found: error
