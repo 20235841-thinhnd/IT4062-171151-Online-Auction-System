@@ -13,7 +13,7 @@ static const CommandSpec commands[] = {
     {CMD_CREATE_ROOM, 1, 1}, {CMD_LIST_ROOMS, 0, 0},
     {CMD_JOIN_ROOM, 1, 1}, {CMD_LEAVE_ROOM, 0, 0},
     {CMD_ADD_ITEM, 4, 5}, {CMD_DEL_ITEM, 2, 2},
-    {CMD_GET_ITEM, 2, 2}, {CMD_LIST_ITEMS, 1, 1}, {CMD_START_AUCTION, 1, 1},
+    {CMD_GET_ITEM, 2, 3}, {CMD_LIST_ITEMS, 1, 1}, {CMD_START_AUCTION, 1, 1},
     {CMD_BID, 3, 3}, {CMD_BUY_NOW, 2, 2}, {CMD_PING, 0, 0},
     {"QUIT", 0, 0}
 };

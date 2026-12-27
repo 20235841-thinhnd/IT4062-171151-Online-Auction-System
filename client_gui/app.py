@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 from datetime import datetime
+from math import ceil
+from time import monotonic
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Dict, Optional
@@ -59,6 +61,8 @@ class AuctionApp:
         self.room_role_var = tk.StringVar(value="")
 
         self.active_title_var = tk.StringVar(value="Chưa có vật phẩm nào đang đấu giá")
+        self.deadline = None
+        self.clock_var = tk.StringVar()
         self.active_desc_var = tk.StringVar(value="")
         self.active_start_var = tk.StringVar(value="Khởi điểm: -")
         self.active_price_var = tk.StringVar(value="Giá hiện tại: -")
@@ -195,8 +199,10 @@ class AuctionApp:
         left_info = ttk.Frame(info_row)
         left_info.pack(side="left", fill="x", expand=True)
         ttk.Label(left_info, textvariable=self.active_title_var, font=("TkDefaultFont", 13, "bold")).pack(anchor="w")
-        ttk.Label(left_info, textvariable=self.active_desc_var, foreground="#546e7a").pack(anchor="w", pady=(2, 0))
+        ttk.Label(left_info, textvariable=self.active_desc_var, wraplength=400, foreground="#546e7a").pack(anchor="w", pady=(2, 0))
 
+        ttk.Label(left_info, textvariable=self.clock_var, foreground="#155e75",
+                  font=("TkDefaultFont", 12, "bold")).pack(anchor="w")
         price_info = ttk.Frame(info_row)
         price_info.pack(side="right", padx=(10, 0))
         ttk.Label(price_info, textvariable=self.active_price_var, style="Price.TLabel").pack(anchor="e")
@@ -273,6 +279,7 @@ class AuctionApp:
         self.items_tree.column("leader", width=140, anchor="center")
 
         self.items_tree.tag_configure("ACTIVE", background="#e8f5e9", foreground="#1b5e20")
+        self.items_tree.tag_configure("UNSOLD", foreground="#b45309")
         self.items_tree.tag_configure("SOLD", foreground="#757575")
         self.items_tree.tag_configure("PENDING", foreground="#212121")
 
@@ -369,14 +376,19 @@ class AuctionApp:
         self.start_auction_btn.configure(state=owner_state)
 
         can_bid = (not is_owner) and (self.active_item_id is not None)
+        self.buy_now_btn.configure(state="normal" if can_bid else "disabled")
+        item = self.items_by_id.get(self.active_item_id)
+        can_bid = (can_bid and item and item["leader"] != self.username and
+                   item["current_price"] + MIN_BID_INCREMENT < item["buy_now_price"])
         bid_state = "normal" if can_bid else "disabled"
         self.quick_bid_btn.configure(state=bid_state)
         self.custom_bid_btn.configure(state=bid_state)
-        self.buy_now_btn.configure(state=bid_state)
 
     def _update_live_panel(self) -> None:
         if self.active_item_id is None or self.active_item_id not in self.items_by_id:
             self.active_title_var.set("Chưa có vật phẩm nào đang đấu giá")
+            self.deadline = None
+            self.clock_var.set("")
             self.active_desc_var.set("")
             self.active_start_var.set("Khởi điểm: -")
             self.active_price_var.set("Giá hiện tại: -")
@@ -484,8 +496,8 @@ class AuctionApp:
         if not name:
             messagebox.showwarning("Thiếu thông tin", "Vui lòng nhập tên phòng.")
             return
-        if any(c in name for c in ("|", ";", "\r", "\n")):
-            messagebox.showwarning("Ký tự không hợp lệ", "Tên phòng không được chứa '|' hoặc ';'.")
+        if any(c in name for c in ("|", ":", ";", "\r", "\n")):
+            messagebox.showwarning("Ký tự không hợp lệ", "Tên phòng không được chứa '|', ':' hoặc ';'.")
             return
         self._safe_send(lambda: self.client.create_room(name))
 
@@ -523,8 +535,8 @@ class AuctionApp:
         if not name:
             messagebox.showwarning("Thiếu thông tin", "Vui lòng nhập tên vật phẩm.")
             return
-        if any(c in name or c in desc for c in ("|", ";", "\r", "\n")):
-            messagebox.showwarning("Ký tự không hợp lệ", "Tên và mô tả không được chứa '|' hoặc ';'.")
+        if ":" in name or any(c in name or c in desc for c in ("|", ";", "\r", "\n")):
+            messagebox.showwarning("Ký tự không hợp lệ", "Tên và mô tả không được chứa '|' hoặc ';'. Tên cũng không được chứa ':'.")
             return
         if start_price is None or buy_now_price is None:
             messagebox.showwarning("Giá không hợp lệ", "Giá khởi điểm và giá mua ngay phải là số nguyên dương.")
@@ -577,6 +589,9 @@ class AuctionApp:
             messagebox.showwarning("Giá không hợp lệ", "Vui lòng nhập số tiền hợp lệ.")
             return
         item = self.items_by_id.get(self.active_item_id)
+        if item and amount >= int(item["buy_now_price"]):
+            messagebox.showwarning("Giá đạt mức mua ngay", "Hãy chọn Mua ngay để chốt giao dịch.")
+            return
         if item and amount < int(item["current_price"]) + MIN_BID_INCREMENT:
             min_required = int(item["current_price"]) + MIN_BID_INCREMENT
             messagebox.showwarning(
@@ -595,14 +610,13 @@ class AuctionApp:
         if not item:
             return
         buy_price = int(item["buy_now_price"])
+        rid, iid = self.current_room_id, self.active_item_id
         confirmed = messagebox.askyesno(
             "Xác nhận mua ngay",
             f"Chốt mua ngay vật phẩm #{item['item_id']} ({item['name']}) với giá {format_vnd(buy_price)}?",
         )
-        if not confirmed or self.current_room_id is None or self.active_item_id is None:
+        if not confirmed or (rid, iid) != (self.current_room_id, self.active_item_id):
             return
-        rid = self.current_room_id
-        iid = self.active_item_id
         self._safe_send(lambda: self.client.buy_now(rid, iid))
 
     def _reset_room_state(self) -> None:
@@ -694,10 +708,20 @@ class AuctionApp:
             self._set_warning_banner("Chưa có vật phẩm đang đấu giá", "#eceff1", "#37474f")
 
         self._update_live_panel()
+        self._sync_active_item()
+
+    def _sync_active_item(self) -> None:
+        rid, iid = self.current_room_id, self.active_item_id
+        if rid is not None and iid is not None:
+            self._safe_send(lambda: self.client.get_item(rid, iid, with_time=True))
 
     def _poll_messages(self) -> None:
         for msg in self.client.drain_messages():
             self._handle_message(msg)
+        if self.deadline is not None:
+            seconds = max(0, ceil(self.deadline - monotonic()))
+            self.clock_var.set(f"Dự kiến chốt sau {seconds // 60:02d}:{seconds % 60:02d}"
+                               if seconds else "Đang chờ máy chủ chốt phiên")
         self._poll_job = self.root.after(POLL_INTERVAL_MS, self._poll_messages)
 
     def _handle_message(self, msg: ServerMessage) -> None:
@@ -712,6 +736,17 @@ class AuctionApp:
             self._handle_disconnect(reason)
 
     def _handle_ok(self, msg: ServerMessage) -> None:
+        f = msg.fields
+        if len(f) == 12:  # GET_ITEM with TIME
+            iid = int(f[2])
+            item = self.items_by_id.get(iid)
+            if iid == self.active_item_id and item and f[7] == "ACTIVE" and int(f[5]) == item["current_price"]:
+                item["desc"] = f[9]
+                self.deadline = monotonic() + int(f[10])
+                self._update_live_panel()
+                if int(f[11]):
+                    self._show_warning(int(f[11]), iid, int(f[5]), f[8])
+            return
         text = msg.message_text
         if text.startswith("Connected"):
             self.conn_status_var.set("Đã kết nối tới Server")
@@ -883,6 +918,7 @@ class AuctionApp:
                 "#e8f5e9",
                 "#1b5e20",
             )
+            self._sync_active_item()
             self._set_status(f"Giá mới #{item_id}: {format_vnd(price)} ({bidder})")
             return
 
@@ -891,17 +927,17 @@ class AuctionApp:
             item_id = int(fields[3])
             price = int(fields[4])
             leader = fields[5]
-            leader_text = "Chưa có ai" if leader == "NONE" else leader
+            self._append_log(f"[CẢNH BÁO {attempt}/3] #{item_id} • {format_vnd(price)}")
+            self._show_warning(attempt, item_id, price, leader)
+            self._sync_active_item()
+            return
 
-            palette = {
-                1: ("#fff8e1", "#e65100"),
-                2: ("#ffe0b2", "#bf360c"),
-                3: ("#ffcdd2", "#b71c1c"),
-            }
-            bg, fg = palette.get(attempt, ("#ffe0b2", "#bf360c"))
-            banner = f"CẢNH BÁO LẦN {attempt}/3 — Vật phẩm #{item_id} ({format_vnd(price)} • {leader_text}) sắp chốt đơn!"
-            self._set_warning_banner(banner, bg, fg)
-            self._append_log(f"[CẢNH BÁO {attempt}/3] #{item_id} • {format_vnd(price)} • dẫn đầu: {leader_text}")
+        if event == "ITEM_UNSOLD" and len(fields) >= 3:
+            text = f"Vật phẩm #{fields[2]} hết giờ, không có người trả giá."
+            self._append_log(text)
+            self._set_warning_banner(text, "#fff7ed", "#9a3412")
+            self._set_status(text)
+            self._on_refresh_items()
             return
 
         if event == "ITEM_SOLD" and len(fields) >= 6:
@@ -920,6 +956,18 @@ class AuctionApp:
             self._append_log(f"[CHỐT ĐƠN] #{item_id} thuộc về {winner_text} với giá {format_vnd(price)} ({reason_text}).")
             self._set_status(f"Đã chốt đơn vật phẩm #{item_id}")
             self._on_refresh_items()
+
+    def _show_warning(self, attempt, item_id, price, leader):
+        leader_text = "Chưa có ai" if leader == "NONE" else leader
+
+        palette = {
+            1: ("#fff8e1", "#e65100"),
+            2: ("#ffe0b2", "#bf360c"),
+            3: ("#ffcdd2", "#b71c1c"),
+        }
+        bg, fg = palette.get(attempt, ("#ffe0b2", "#bf360c"))
+        banner = f"CẢNH BÁO LẦN {attempt}/3 — Vật phẩm #{item_id} ({format_vnd(price)} • {leader_text}) sắp chốt đơn!"
+        self._set_warning_banner(banner, bg, fg)
 
     def _handle_disconnect(self, reason: str) -> None:
         self.username = None

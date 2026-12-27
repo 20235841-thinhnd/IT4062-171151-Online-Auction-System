@@ -17,7 +17,7 @@ import threading
 from typing import List, Optional
 
 PROTOCOL_DELIMITER = b"\r\n"
-DEFAULT_MAX_LINE_LENGTH = 4096
+DEFAULT_MAX_LINE_LENGTH = 8192
 DEFAULT_MAX_BUFFER_SIZE = 65536
 
 
@@ -169,8 +169,8 @@ class AsyncAuctionClient:
             raise ValueError("Command cannot contain embedded CR or LF characters")
 
         payload = f"{clean_cmd}\r\n".encode("utf-8")
-        if len(payload) > self.max_line_length:
-            raise ValueError(f"Command exceeds max line length ({self.max_line_length} bytes)")
+        if len(payload) > min(1024, self.max_line_length):
+            raise ValueError(f"Command exceeds max line length ({min(1024, self.max_line_length)} bytes)")
 
         with self._send_lock:
             with self._state_lock:
@@ -300,11 +300,16 @@ class AsyncAuctionClient:
         description: str = "",
     ) -> None:
         self.send_command(
-            f"ADD_ITEM|{room_id}|{name}|{start_price}|{buy_now_price}|{description}"
+            f"ADD_ITEM|{room_id}|{name}|{start_price}|{buy_now_price}"
+            + (f"|{description}" if description else "")
         )
 
     def del_item(self, room_id: int, item_id: int) -> None:
         self.send_command(f"DEL_ITEM|{room_id}|{item_id}")
+
+    def get_item(self, room_id: int, item_id: int, with_time: bool = False) -> None:
+        suffix = "|TIME" if with_time else ""
+        self.send_command(f"GET_ITEM|{room_id}|{item_id}{suffix}")
 
     def list_items(self, room_id: int) -> None:
         self.send_command(f"LIST_ITEMS|{room_id}")
